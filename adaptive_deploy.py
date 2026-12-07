@@ -13,6 +13,27 @@ import yaml
 from threading import Event, Thread
 from queue import Queue
 
+from view_handlers import ACCT as _ACCT, _ACCT_ON
+
+# JSA I1: phase timestamps (same format as unified_viewer._tlog). Default OFF.
+_PHASE_TS = os.environ.get("FSRR_PHASE_TS", "0") == "1"
+
+
+def _tlog(event, **kv):
+    if not _PHASE_TS:
+        return
+    import time as _tt
+    kvs = " ".join(f"{k}={str(v).replace(' ', '')}" for k, v in kv.items())
+    print(f"[T] {_tt.time():.3f} {_tt.monotonic():.3f} {event} {kvs}".rstrip(), flush=True)
+
+
+def _qlen(q):
+    try:
+        return int(q.qsize()) if q is not None else 0
+    except Exception:
+        return 0
+
+
 from model_processors import (
     run_yolo_cpu_process,
     run_resnet_cpu_process,
@@ -256,6 +277,10 @@ class AdaptiveDeployManager:
                 v.resnet_feeder.update_intervals(v.model_settings)
         except Exception as e:
             print(f"[AdaptiveDeploy] failed to push updated intervals: {e}")
+        if _PHASE_TS:
+            _tlog("rate_change", combo=combo_key, path="hot_swap",
+                  rates=",".join(f"{vn}:{(v.model_settings.get(vn) or {}).get('infps')}"
+                                 for vn in self.NAMED_VIEWS if vn not in new_views_without))
 
         print(f"[AdaptiveDeploy] Transition complete. kept={kept_views}, swapped={swapped_views}")
 
@@ -267,6 +292,10 @@ class AdaptiveDeployManager:
         v = self.viewer
         import time as _t
         _swap_t0 = _t.time()  # transition start (for delta measurement, work 2)
+        _tlog("apply_start", scope="view", view=vname, combo=getattr(v, 'requested_combination', ''),
+              model=new_cfg.get("model", ""), frm=old_cfg.get("execution", "cpu"),
+              to=new_cfg.get("execution", "cpu"),
+              backlog=_qlen(getattr(v, f"{vname}_frame_queue", None)))
 
         # References to old resources
         old_shutdown = getattr(v, f"{vname}_shutdown_event", None)
@@ -318,7 +347,11 @@ class AdaptiveDeployManager:
             m2, l2 = self._transfer(old_frame_q, new_frame_q)
             moved += m2
             lost += l2
+            _out_lost = _qlen(old_output_q) if _ACCT_ON else 0
             self._drain(old_output_q)
+            if _ACCT_ON and (lost or _out_lost):
+                # JSA I2: frames lost while handing the view to the new worker
+                _ACCT.add(vname, "xfer_lost", lost + _out_lost)
             print(f"[AdaptiveDeploy] {vname}: backlog preserved across hot-swap "
                   f"(moved={moved} dropped={lost})")
 
@@ -334,6 +367,10 @@ class AdaptiveDeployManager:
             # worker stopped (service on this view resumes on the new worker).
             print(f"[AdaptiveDeploy] {vname}: hot-swap complete "
                   f"(delta={_delta*1000:.0f}ms)")
+            _tlog("apply_done", scope="view", view=vname,
+                  combo=getattr(v, 'requested_combination', ''),
+                  delta_ms=f"{_delta*1000:.0f}", moved=moved, lost=lost,
+                  out_lost=(_out_lost if _ACCT_ON else ""))
 
         watcher = Thread(target=_watcher, name=f"adaptive_watcher_{vname}", daemon=True)
         watcher.start()
@@ -343,22 +380,33 @@ class AdaptiveDeployManager:
     # ------------------------------------------------------------------
     def _stop_view_worker(self, vname):
         v = self.viewer
+        _tlog("apply_start", scope="view", view=vname, combo=getattr(v, 'requested_combination', ''),
+              kind="stop", backlog=_qlen(getattr(v, f"{vname}_frame_queue", None)))
         ev = getattr(v, f"{vname}_shutdown_event", None)
         proc = getattr(v, f"{vname}_process", None)
         if ev is not None:
             ev.set()
         if proc is not None and proc.is_alive():
             proc.join(timeout=3.0)
+        if _ACCT_ON:
+            _n = (_qlen(getattr(v, f"{vname}_frame_queue", None))
+                  + _qlen(getattr(v, _output_queue_attr(vname), None)))
+            if _n:
+                _ACCT.add(vname, "xfer_lost", _n)
         # Drain queues
         self._drain(getattr(v, f"{vname}_frame_queue", None))
         self._drain(getattr(v, _output_queue_attr(vname), None))
         print(f"[AdaptiveDeploy] {vname}: stopped (no longer used)")
+        _tlog("apply_done", scope="view", view=vname, kind="stop")
 
     # ------------------------------------------------------------------
     # Internal: start a fresh view worker (view newly used)
     # ------------------------------------------------------------------
     def _start_fresh_view(self, vname, cfg):
         v = self.viewer
+        _tlog("apply_start", scope="view", view=vname, combo=getattr(v, 'requested_combination', ''),
+              kind="fresh", model=cfg.get("model", ""), to=cfg.get("execution", "cpu"),
+              backlog=_qlen(getattr(v, f"{vname}_frame_queue", None)))
         # Reuse the view's existing input queue when there is one, exactly as
         # UnifiedViewer.initialize_processes does (create-once, then reuse), so
         # any backlog the view already carries survives the transition. Only
@@ -389,6 +437,8 @@ class AdaptiveDeployManager:
             v.yolo_views.discard(vname)
 
         print(f"[AdaptiveDeploy] {vname}: started fresh ({cfg.get('execution','cpu')})")
+        # worker launched; there is no ready signal on this path (ready_event=None)
+        _tlog("apply_done", scope="view", view=vname, kind="fresh")
 
     # ------------------------------------------------------------------
     # Internal: restart all headless workers

@@ -19,7 +19,17 @@ import signal
 import sys
 
 
+def _tlog(event, **kv):
+    # JSA I1: child-side [T] line (FSRR_PHASE_TS=1 only; same format as the parent)
+    if os.environ.get("FSRR_PHASE_TS", "0") != "1":
+        return
+    import time as _tt
+    kvs = " ".join(f"{k}={str(v).replace(' ', '')}" for k, v in kv.items())
+    print(f"[T] {_tt.time():.3f} {_tt.monotonic():.3f} {event} {kvs}".rstrip(), flush=True)
+
+
 def main() -> int:
+    _tlog("bg_sync_start", side="child", pid=os.getpid())
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
     ap.add_argument("--device", required=True)  # gpu | cpu | npu
@@ -52,6 +62,8 @@ def main() -> int:
         open(args.ready, "w").write("ready")
     except Exception:
         pass
+    _tlog("bg_sync_ready", side="child", model=args.model, device=args.device,
+          load_ms=f"{engine.load_ms:.0f}", pid=os.getpid())
 
     # A VLM (qwen2_vl) needs an image input; the mobilint NPU build errors on a
     # None image. The background job only exists to generate continuously and
@@ -88,6 +100,8 @@ def main() -> int:
     except Exception:
         pass
     print(f"{tag} stopped", flush=True)
+    _tlog("apply_done", scope="bg", side="child", action="stop", model=args.model,
+          device=args.device, pid=os.getpid())
     return 0
 
 

@@ -42,6 +42,77 @@ def _perframe_log(view, model, infer_ms, wait_ms, deadline_ms):
         pass
 
 
+# JSA I2/I3: run-level cumulative accounting (FSRR_ACCT_CUM=1) and latest-value
+# shedding (FSRR_SHED=1). Recording only: the existing counters (drop_counts,
+# infer_count, _lat_win) and every control decision that reads them are untouched.
+# These counters live at module level so neither the warm-up reset nor a mode-0
+# handler re-creation can clear them. Both default OFF.
+_ACCT_CUM = os.environ.get("FSRR_ACCT_CUM", "0") == "1"
+_SHED = os.environ.get("FSRR_SHED", "0") == "1"
+_ACCT_ON = _ACCT_CUM or _SHED
+ACCT_FIELDS = ("arrived", "done", "late", "qfull", "policy", "xfer_lost")
+
+
+class _RunAccounting:
+    """Per-view counters from process start; never reset."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.c = {}
+        # (monotonic_ts, e2e_ms) per view, never cleared by a reset; trimmed to
+        # the last 10 s so it stays small (V uses 0.2 s, the SLO check 3 s).
+        self.lat = {}
+
+    def add(self, view, field, n=1):
+        with self.lock:
+            d = self.c.setdefault(view, dict.fromkeys(ACCT_FIELDS, 0))
+            d[field] += n
+
+    def get(self, view):
+        with self.lock:
+            return dict(self.c.get(view) or dict.fromkeys(ACCT_FIELDS, 0))
+
+    def record(self, view, ts, e2e_ms):
+        with self.lock:
+            w = self.lat.setdefault(view, deque())
+            w.append((ts, float(e2e_ms)))
+            while w and w[0][0] < ts - 10.0:
+                w.popleft()
+
+    def mean_latency(self, view, window_s, now=None):
+        now = time.monotonic() if now is None else now
+        with self.lock:
+            vals = [e for t, e in (self.lat.get(view) or ()) if t >= now - window_s]
+        return (sum(vals) / len(vals)) if vals else None
+
+
+ACCT = _RunAccounting()
+
+
+def _acct_complete(view, model_settings, e2e_ms, ts):
+    if not _ACCT_ON:
+        return
+    ACCT.add(view, "done")
+    if e2e_ms > _deadline_ms(model_settings, view):
+        ACCT.add(view, "late")
+    ACCT.record(view, ts, e2e_ms)
+
+
+def _shed_drain(view, q):
+    """Latest-value shedding: drop everything already queued for this view
+    before the new frame is put, counting it as a policy drop (never as a
+    queue-full drop, so the saturation guard input is untouched)."""
+    n = 0
+    while True:
+        try:
+            q.get_nowait()
+            n += 1
+        except Exception:
+            break
+    if n:
+        ACCT.add(view, "policy", n)
+
+
 def _deadline_ms(model_settings, view_name):
     """L_SLO for a view: slo_ms if set, else 1000/infps."""
     try:
@@ -129,7 +200,10 @@ class ViewHandler:
     def record_latency(self, e2e_ms):
         """Append one completed frame's end-to-end latency to the Delta window."""
         try:
-            self._lat_win.append((time.monotonic(), float(e2e_ms)))
+            _ts = time.monotonic()
+            self._lat_win.append((_ts, float(e2e_ms)))
+            if _ACCT_ON:
+                _acct_complete(self.view_name, self.model_settings, float(e2e_ms), _ts)
         except Exception:
             pass
 
@@ -328,6 +402,8 @@ class VideoFeeder:
         # frame-accounting audit: enqueued == completed + dropped + residual).
         # Pure counter, no behavior change.
         self.enqueue_counts = {v: 0 for v in view_frame_queues.keys()}
+        # JSA I3: views under latest-value shedding (only ever filled when FSRR_SHED=1)
+        self.shed_views = set()
         # Compute per-view enqueue intervals from infps
         self.view_intervals = {}
         for v in self.yolo_views:
@@ -429,6 +505,10 @@ class VideoFeeder:
                         if n_copies:
                             self.last_enqueue_ts[view_name] = now
                     for _ in range(n_copies):
+                        if _SHED and view_name in self.shed_views:
+                            _shed_drain(view_name, frame_q)
+                        if _ACCT_ON:
+                            ACCT.add(view_name, "arrived")
                         try:
                             frame_q.put_nowait((frame.copy(), now))
                             try:
@@ -436,6 +516,8 @@ class VideoFeeder:
                             except Exception:
                                 pass
                         except queue.Full:
+                            if _ACCT_ON:
+                                ACCT.add(view_name, "qfull")
                             try:
                                 self.drop_counts[view_name] += 1
                             except Exception:
@@ -477,6 +559,8 @@ class ResnetImageFeeder:
         except Exception:
             self.drop_counts = {}
             self.enqueue_counts = {}
+        # JSA I3: views under latest-value shedding (only ever filled when FSRR_SHED=1)
+        self.shed_views = set()
         # Compute per-view interval from infps
         self.view_intervals = {}
         for v in self.resnet_views:
@@ -587,6 +671,10 @@ class ResnetImageFeeder:
                         img = self._next_image(view_name)
                         if img is None:
                             break
+                        if _SHED and view_name in self.shed_views:
+                            _shed_drain(view_name, q)
+                        if _ACCT_ON:
+                            ACCT.add(view_name, "arrived")
                         try:
                             q.put_nowait((img, now))
                             try:
@@ -594,6 +682,8 @@ class ResnetImageFeeder:
                             except Exception:
                                 pass
                         except queue.Full:
+                            if _ACCT_ON:
+                                ACCT.add(view_name, "qfull")
                             try:
                                 self.drop_counts[view_name] = int(self.drop_counts.get(view_name, 0)) + 1
                             except Exception:

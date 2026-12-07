@@ -15,6 +15,19 @@ from datetime import datetime
 _ELL_DELTA = float(os.environ.get("FSRR_ELL_DELTA", "0.2"))
 _V_T_WINDOW = float(os.environ.get("FSRR_V_WINDOW", "3.0"))
 
+# JSA I1: phase timestamps. One "[T] <epoch> <monotonic> <event> k=v ..." line per
+# event, flushed immediately. Default OFF; when off nothing is printed.
+_PHASE_TS = os.environ.get("FSRR_PHASE_TS", "0") == "1"
+_EPS_T = 1.0   # epsilon for first_violation / first_below_eps (fixed eps=1)
+
+
+def _tlog(event, **kv):
+    if not _PHASE_TS:
+        return
+    import time as _tt
+    kvs = " ".join(f"{k}={str(v).replace(' ', '')}" for k, v in kv.items())
+    print(f"[T] {_tt.time():.3f} {_tt.monotonic():.3f} {event} {kvs}".rstrip(), flush=True)
+
 
 def _frame_buffer():
     """Per-view input-queue depth (the fluid model's buffer B). Single source of
@@ -36,6 +49,7 @@ import threading
 # Import local modules
 from utils import get_cpu_metrics, create_x_image, convert_cv_to_qt
 from view_handlers import ModelSignals, YoloViewHandler, ResNetViewHandler, VideoFeeder, ResnetImageFeeder
+from view_handlers import ACCT as _ACCT, _ACCT_CUM, _ACCT_ON, _SHED
 from model_processors import (
     video_reader_process,
     run_yolo_cpu_process,
@@ -973,8 +987,19 @@ class UnifiedViewer(QMainWindow):
                     existing_rf.view_frame_queues[vn] = q
             existing_rf.update_intervals(self.model_settings)
 
+        _tlog("rate_change", combo=getattr(self, 'current_combination', ''), path="start",
+              rates=self._rates_str())
         # Start view handler threads
         self.initialize_view_handlers()
+
+    def _rates_str(self):
+        """view:infps list of the scheduled views (for the [T] rate_change event)."""
+        out = []
+        for vn in ("view1", "view2", "view3", "view4"):
+            if vn in getattr(self, 'views_without_model', set()):
+                continue
+            out.append(f"{vn}:{(self.model_settings.get(vn) or {}).get('infps')}")
+        return ",".join(out)
     
     def initialize_view_handlers(self):
         """Initialize and start view handler threads."""
@@ -1289,6 +1314,8 @@ class UnifiedViewer(QMainWindow):
             self.video_feeder.update_intervals(self.model_settings)
         if getattr(self, 'resnet_feeder', None):
             self.resnet_feeder.update_intervals(self.model_settings)
+        _tlog("rate_change", combo=getattr(self, 'current_combination', ''), path="in_place",
+              rates=self._rates_str())
         print(f"[UnifiedViewer] Input rates updated live: {input_fps_by_model}")
 
     def apply_static_phase(self, schedule_file, combination_name):
@@ -1440,6 +1467,9 @@ class UnifiedViewer(QMainWindow):
             
         # Schedule stopping execution after the specified duration (includes warmup)
         QTimer.singleShot(duration * 1000, self.timed_shutdown)
+        if getattr(self, '_restart_pending', False):
+            self._restart_pending = False
+            _tlog("restart_done", combo=getattr(self, 'current_combination', ''))
     
     def cancel_timed_shutdown(self):
         """Prevent the pending timed_shutdown from stopping execution.
@@ -1508,6 +1538,7 @@ class UnifiedViewer(QMainWindow):
         
     def _begin_measurement_window(self):
         """Reset all per-view and feeder counters after warmup to start measurement."""
+        _tlog("warmup_reset", combo=getattr(self, 'current_combination', ''))
         try:
             import time as _t
             # Mark measurement window start (used for elapsed-based drop rate)
@@ -1542,6 +1573,12 @@ class UnifiedViewer(QMainWindow):
             return
         # Mark as stopped to ensure idempotency
         self._already_stopped = True
+        # JSA I1/I2: the executor flags a mode-0 phase whose next transition moves a
+        # model (boundguard._run_next); this stop is then the restart's halt.
+        if getattr(self, '_restart_expected', False):
+            self._restart_expected = False
+            self._restart_pending = True
+            _tlog("restart_start", combo=getattr(self, 'current_combination', ''))
         # Mark run inactive immediately to avoid duplicate starts racing during stop
         try:
             self._run_active = False
@@ -1662,6 +1699,15 @@ class UnifiedViewer(QMainWindow):
         ]
         for name in queue_names:
             q = getattr(self, name, None)
+            if _ACCT_ON and getattr(self, '_restart_pending', False) and q is not None:
+                # JSA I2: results completed by a worker but discarded by the mode-0
+                # restart never reach the handler -> transition loss.
+                try:
+                    _n = q.qsize()
+                except Exception:
+                    _n = 0
+                if _n:
+                    _ACCT.add(name.split('_')[0], "xfer_lost", _n)
             drain_queue(q, name)
         # Drain headless queues
         try:
@@ -1927,6 +1973,40 @@ class UnifiedViewer(QMainWindow):
                 while self._vt_window and self._vt_window[0][0] < _nowv - _V_T_WINDOW:
                     self._vt_window.popleft()
                 _v_t = sum(x for _, x in self._vt_window) / len(self._vt_window)
+                # JSA I2: same V(t), but from the run-level latency window that no
+                # reset clears (view_handlers.ACCT); recorded only.
+                _v_nr = None
+                if _ACCT_ON:
+                    _vs_nr, _n_nr = 0.0, 0
+                    for _vn in sched:
+                        _li2 = _ACCT.mean_latency(_vn, _ELL_DELTA, now=_nowv)
+                        if _li2 is None or _li2 <= 0:
+                            continue
+                        _h2 = getattr(self, f"{_vn}_handler", None)
+                        _ms2 = ((getattr(_h2, 'model_settings', None) or {}).get(_vn, {})
+                                if _h2 is not None else (self.model_settings or {}).get(_vn, {}))
+                        _lslo2 = (float(_ms2['slo_ms']) if _ms2.get('slo_ms') is not None
+                                  else (1000.0 / float(_ms2.get('infps', 10.0) or 10.0)))
+                        _vs_nr += max(0.0, (_li2 / _lslo2) - 1.0)
+                        _n_nr += 1
+                    if not hasattr(self, '_vt_window_nr'):
+                        self._vt_window_nr = _deque()
+                    self._vt_window_nr.append((_nowv, (_vs_nr / _n_nr) if _n_nr > 0 else 0.0))
+                    while self._vt_window_nr and self._vt_window_nr[0][0] < _nowv - _V_T_WINDOW:
+                        self._vt_window_nr.popleft()
+                    _v_nr = sum(x for _, x in self._vt_window_nr) / len(self._vt_window_nr)
+                if _SHED:
+                    self._last_v_t = _v_t
+                if _PHASE_TS:
+                    if _v_t > _EPS_T and not getattr(self, '_t_first_violation', False):
+                        self._t_first_violation = True
+                        _tlog("first_violation", combo=combo, v=f"{_v_t:.4f}",
+                              v_noreset=("" if _v_nr is None else f"{_v_nr:.4f}"))
+                    elif (_v_t <= _EPS_T and getattr(self, '_t_first_violation', False)
+                          and not getattr(self, '_t_first_below', False)):
+                        self._t_first_below = True
+                        _tlog("first_below_eps", combo=combo, v=f"{_v_t:.4f}",
+                              v_noreset=("" if _v_nr is None else f"{_v_nr:.4f}"))
                 # Drop rate
                 import time as _t2
                 _active = set(list(getattr(self, 'yolo_views', set()) or set())) | set(list(getattr(self, 'resnet_views', set()) or set()))
@@ -1954,13 +2034,22 @@ class UnifiedViewer(QMainWindow):
                     with open(csv_path, 'a', newline='') as _cf:
                         _w = _csv.writer(_cf)
                         if write_header:
-                            _w.writerow(['timestamp', 'combination', 'total_fps',
-                                         'view1_fps', 'view2_fps', 'view3_fps', 'view4_fps',
-                                         'view1_infer_ms', 'view2_infer_ms', 'view3_infer_ms', 'view4_infer_ms',
-                                         'drop_rate_fps', 'v_score',
-                                         'backlog_total', 'view1_q', 'view2_q', 'view3_q', 'view4_q',
-                                         'drop_count'])
-                        _w.writerow([
+                            _hdr = ['timestamp', 'combination', 'total_fps',
+                                    'view1_fps', 'view2_fps', 'view3_fps', 'view4_fps',
+                                    'view1_infer_ms', 'view2_infer_ms', 'view3_infer_ms', 'view4_infer_ms',
+                                    'drop_rate_fps', 'v_score',
+                                    'backlog_total', 'view1_q', 'view2_q', 'view3_q', 'view4_q',
+                                    'drop_count']
+                            if _ACCT_CUM:
+                                # JSA I2: appended after the existing columns, which keep
+                                # their order and meaning.
+                                _hdr += ['epoch_s', 'mono_s', 'v_score_noreset']
+                                for _vn in ("view1", "view2", "view3", "view4"):
+                                    _hdr += [f'{_vn}_{k}' for k in (
+                                        'arrived_cum', 'done_cum', 'late_cum', 'qfull_cum',
+                                        'policy_cum', 'xfer_lost_cum', 'qlen', 'acct_gap')]
+                            _w.writerow(_hdr)
+                        _row = [
                             datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                             combo, f"{t_fps:.2f}",
                             f"{v1f:.2f}", f"{v2f:.2f}", f"{v3f:.2f}", f"{v4f:.2f}",
@@ -1968,7 +2057,18 @@ class UnifiedViewer(QMainWindow):
                             f"{_dr:.4f}", f"{_v_t:.6f}",
                             _backlog_total, _q['view1'], _q['view2'], _q['view3'], _q['view4'],
                             int(_td),
-                        ])
+                        ]
+                        if _ACCT_CUM:
+                            _row += [f"{_tw.time():.3f}", f"{_nowv:.3f}",
+                                     "" if _v_nr is None else f"{_v_nr:.6f}"]
+                            for _vn in ("view1", "view2", "view3", "view4"):
+                                _c = _ACCT.get(_vn)
+                                # arrived = done + qfull + policy + xfer_lost + qlen + in-flight
+                                _gap = (_c['arrived'] - _c['done'] - _c['qfull'] - _c['policy']
+                                        - _c['xfer_lost'] - _q[_vn])
+                                _row += [_c['arrived'], _c['done'], _c['late'], _c['qfull'],
+                                         _c['policy'], _c['xfer_lost'], _q[_vn], _gap]
+                        _w.writerow(_row)
         except Exception as _e:
             pass
 

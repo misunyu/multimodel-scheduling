@@ -19,6 +19,24 @@ from typing import List
 from PyQt5.QtWidgets import QApplication
 from PyQt5.QtCore import QTimer, Qt
 from unified_viewer import UnifiedViewer, InfoWindow
+from view_handlers import ACCT as _ACCT, _ACCT_ON, _SHED, _deadline_ms
+
+# JSA I1: phase timestamps, "[T] <epoch> <monotonic> <event> k=v ..." (flushed).
+# Default OFF; with every FSRR_* switch off the executor behaves and prints exactly
+# as at 12b77b4.
+_PHASE_TS = os.environ.get("FSRR_PHASE_TS", "0") == "1"
+
+
+def _tlog(event, **kv):
+    if not _PHASE_TS:
+        return
+    kvs = " ".join(f"{k}={str(v).replace(' ', '')}" for k, v in kv.items())
+    print(f"[T] {time.time():.3f} {time.monotonic():.3f} {event} {kvs}".rstrip(), flush=True)
+
+
+def _shedlog(what, **kv):
+    kvs = " ".join(f"{k}={str(v).replace(' ', '')}" for k, v in kv.items())
+    print(f"[SHED] {time.time():.3f} {time.monotonic():.3f} {what} {kvs}".rstrip(), flush=True)
 
 
 # D5: single mode->method mapping for THIS entry point (boundguard).
@@ -320,6 +338,11 @@ class ScheduleExecutor:
 
         combo = self._combinations[self._index]
         print(f"[Executor] Starting schedule: {combo}")
+        if _PHASE_TS:
+            _bl = self._backlog_by_view()
+            _tlog("apply_start", scope="combo", combo=combo,
+                  backlog_total=sum(_bl.values()),
+                  backlog=",".join(f"{k}:{v}" for k, v in _bl.items()))
 
         # Fixed observation window (work 5): anchor the hard end-time at the first
         # recovery candidate so every variant runs an identical wall-clock window
@@ -369,6 +392,8 @@ class ScheduleExecutor:
             if measured_duration < 1:
                 measured_duration = 1
             QTimer.singleShot(measured_duration * 1000, self._after_stop)
+            _tlog("apply_done", scope="combo", combo=combo, path="static_in_place",
+                  timer_s=measured_duration)
             self._maybe_start_qos_trigger(combo)
             return
 
@@ -399,6 +424,8 @@ class ScheduleExecutor:
                         measured_duration = 1
                     self._prev_running_combo = combo
                     QTimer.singleShot(measured_duration * 1000, self._after_stop)
+                    _tlog("apply_done", scope="combo", combo=combo, path="mode0_in_place",
+                          timer_s=measured_duration)
                     self._maybe_start_qos_trigger(combo)
                     return
 
@@ -508,8 +535,10 @@ class ScheduleExecutor:
         # Mode 4 (stop-and-restart + rollback) does call start_execution because
         # the forward transition itself is a stop-and-restart cycle.
         if (adaptive or reactive) and getattr(self._viewer, '_run_active', False):
+            _apply_path = "hot_swap"
             print(f"[Executor] {'Reactive' if reactive else 'Adaptive'}: execution continues, hot-swap in progress")
         else:
+            _apply_path = "start_execution"
             self._viewer.start_execution(run_duration)
 
         # Capture prev state BEFORE we overwrite it, so the mode-2/mode-4
@@ -596,8 +625,21 @@ class ScheduleExecutor:
 
         self._duration_timer = QTimer(self._viewer if self._viewer else None)
         self._duration_timer.setSingleShot(True)
-        self._duration_timer.timeout.connect(self._after_stop)
+        if _PHASE_TS:
+            self._duration_timer.timeout.connect(
+                self._cap_timeout_handler(combo, time.monotonic(), after_ms / 1000.0))
+        else:
+            self._duration_timer.timeout.connect(self._after_stop)
         self._duration_timer.start(after_ms)
+        if _PHASE_TS:
+            _tlog("apply_done", scope="combo", combo=combo,
+                  path=_apply_path, timer_s=f"{after_ms / 1000.0:.3f}")
+        # JSA I1/I2: a mode-0 phase whose next transition moves a model ends in a
+        # stop-and-restart; flag it so the viewer can mark that halt (restart_start).
+        if ((_PHASE_TS or _ACCT_ON) and self.adaptive_mode == 0 and self._viewer is not None
+                and self._index + 1 < len(self._combinations)
+                and not self._next_transition_is_inplace()):
+            self._viewer._restart_expected = True
 
         # QoS-driven advancement: optionally replace/complement the timer above
         # with a V(t) poll that shortens the phase when a violation is detected.
@@ -606,6 +648,37 @@ class ScheduleExecutor:
     # ------------------------------------------------------------------
     # QoS-driven advancement
     # ------------------------------------------------------------------
+    def _backlog_by_view(self):
+        """{view: qsize} for the scheduled views (JSA I1 apply_start detail)."""
+        out = {}
+        vw = getattr(self._viewer, 'views_without_model', set()) if self._viewer else set()
+        for vn in ("view1", "view2", "view3", "view4"):
+            if vn in vw or self._viewer is None:
+                continue
+            fq = getattr(self._viewer, f"{vn}_frame_queue", None)
+            try:
+                out[vn] = int(fq.qsize()) if fq is not None else 0
+            except Exception:
+                out[vn] = 0
+        return out
+
+    def _cap_timeout_handler(self, combo, armed_mono, timer_s):
+        """JSA I1: wrap the per-combo duration timer so a candidate whose cap
+        expires leaves a `cand_timeout` (planned vs actual), and the last
+        candidate of a trigger walk that expires with no decision leaves
+        `exhausted`. Only installed when FSRR_PHASE_TS=1."""
+        def _fire():
+            if combo.startswith("cand_"):
+                now = time.monotonic()
+                _tlog("cand_timeout", combo=combo, timer_s=f"{timer_s:.3f}",
+                      planned_mono=f"{armed_mono + timer_s:.3f}",
+                      late_ms=f"{(now - armed_mono - timer_s) * 1000:.0f}")
+                if (self.combo_triggers.get(combo) and not self._qos_advance_fired
+                        and self._index >= len(self._combinations) - 1):
+                    _tlog("exhausted", combo=combo)
+            self._after_stop()
+        return _fire
+
     def _stop_qos_poll(self):
         if self._qos_poll_timer is not None:
             try:
@@ -748,6 +821,8 @@ class ScheduleExecutor:
         """Emit the final frame-accounting line for the transition-losslessness
         audit. Gated by FSRR_ACCT so default runs are unchanged. Per view:
         enqueued / completed(handler infer_count) / dropped / residual(qsize)."""
+        if _ACCT_ON:
+            self._dump_accounting2()
         if not os.environ.get("FSRR_ACCT"):
             return
         try:
@@ -765,6 +840,106 @@ class ScheduleExecutor:
                       flush=True)
         except Exception as ex:
             print(f"[ACCT] error: {ex}", flush=True)
+
+    def _dump_accounting2(self):
+        """JSA I2/I3 [ACCT2] line per view, from the run-level counters (never reset):
+        arrived = enqueued + qfull; arrived = done + qfull + policy + xfer_lost +
+        residual + gap (gap = in flight or uncounted). The [ACCT] line is unchanged."""
+        try:
+            enq = self._current_enqueues()
+            for v in ("view1", "view2", "view3", "view4"):
+                c = _ACCT.get(v)
+                fq = getattr(self._viewer, f"{v}_frame_queue", None) if self._viewer else None
+                resid = int(fq.qsize()) if fq is not None else 0
+                gap = (c["arrived"] - c["done"] - c["qfull"] - c["policy"]
+                       - c["xfer_lost"] - resid)
+                print(f"[ACCT2] {v}: arrived={c['arrived']} enqueued={enq.get(v, 0)} "
+                      f"qfull={c['qfull']} policy={c['policy']} xfer_lost={c['xfer_lost']} "
+                      f"done={c['done']} late={c['late']} residual={resid} gap={gap} "
+                      f"enq_check(arrived-qfull-enqueued)={c['arrived'] - c['qfull'] - enq.get(v, 0)}",
+                      flush=True)
+        except Exception as ex:
+            print(f"[ACCT2] error: {ex}", flush=True)
+
+    def _acct_fg_totals(self):
+        """(arrived, done) summed over the scheduled foreground views (JSA I2)."""
+        vw = getattr(self._viewer, 'views_without_model', set()) if self._viewer else set()
+        a = d = 0
+        for v in ("view1", "view2", "view3", "view4"):
+            if v in vw:
+                continue
+            c = _ACCT.get(v)
+            a += c["arrived"]; d += c["done"]
+        return a, d
+
+    # ------------------------------------------------------------------
+    # JSA I3: latest-value queue shedding (FSRR_SHED=1 only)
+    # ------------------------------------------------------------------
+    def _shed_arm(self, combo, reason, hold_secs):
+        """At commit t_c: D = Q(t_c)/(mu_hat - lambda_hat), both rates over the
+        committed candidate's whole validation window (rejected arrivals count as
+        arrivals). Judge at t_c + D + T. Only after a validated commit -- a hold or
+        revert after an exhausted search has no confirmed placement."""
+        t_c = time.monotonic()
+        if reason != "validated":
+            _shedlog("not_applicable", combo=combo, reason=reason)
+            return
+        rec = getattr(self, '_last_validation', None) or {}
+        if rec.get("combo") != combo or "d_arr" not in rec:
+            _shedlog("criterion_missing", combo=combo)
+            return
+        dt = max(1e-9, rec["t1"] - rec["t0"])
+        mu, lam, q = rec["d_done"] / dt, rec["d_arr"] / dt, rec["q"]
+        T = float(self.qos_window_T)
+        end_mono = t_c + hold_secs
+        if mu - lam <= 0:
+            _shedlog("criterion_undefined", combo=combo, Q=q, mu=f"{mu:.2f}", lam=f"{lam:.2f}",
+                     dt=f"{dt:.3f}", t_c=f"{t_c:.3f}")
+            return
+        D = (q or 0) / (mu - lam)
+        planned = t_c + D + T
+        _shedlog("criterion", combo=combo, Q=q, mu=f"{mu:.2f}", lam=f"{lam:.2f}",
+                 dt=f"{dt:.3f}", D=f"{D:.3f}", T=T, t_c=f"{t_c:.3f}",
+                 planned_mono=f"{planned:.3f}", obs_end_mono=f"{end_mono:.3f}")
+        if planned > end_mono:
+            _shedlog("judge_outside_window", combo=combo, planned_mono=f"{planned:.3f}",
+                     obs_end_mono=f"{end_mono:.3f}")
+            return
+        QTimer.singleShot(int(round((D + T) * 1000)), lambda: self._shed_check(combo, planned))
+
+    def _shed_check(self, combo, planned):
+        now = time.monotonic()
+        if not self._running or self._viewer is None:
+            _shedlog("judge_skipped", combo=combo, reason="not_running")
+            return
+        v = getattr(self._viewer, '_last_v_t', None)
+        T = float(self.qos_window_T)
+        vw = getattr(self._viewer, 'views_without_model', set())
+        over = []
+        lat = {}
+        for vn in ("view1", "view2", "view3", "view4"):
+            if vn in vw:
+                continue
+            ms = getattr(self._viewer, 'model_settings', {}) or {}
+            li = _ACCT.mean_latency(vn, T)
+            slo = _deadline_ms(ms, vn)
+            lat[vn] = "" if li is None else f"{li:.1f}/{slo:.1f}"
+            if li is not None and li > slo:
+                over.append(vn)
+        fire = (v is not None and v > self.qos_epsilon)
+        _shedlog("judge", combo=combo, planned_mono=f"{planned:.3f}", actual_mono=f"{now:.3f}",
+                 late_ms=f"{(now - planned) * 1000:.0f}",
+                 V=("" if v is None else f"{v:.4f}"), eps=self.qos_epsilon,
+                 activate=int(fire and bool(over)), views=",".join(over) or "none",
+                 lat_over_slo=",".join(f"{k}:{x}" for k, x in lat.items()))
+        if not (fire and over):
+            return
+        for vn in over:
+            for fname, setname in (("video_feeder", "yolo_views"), ("resnet_feeder", "resnet_views")):
+                f = getattr(self._viewer, fname, None)
+                if f is not None and vn in (getattr(f, setname, set()) or set()):
+                    f.shed_views.add(vn)
+        _shedlog("activated", combo=combo, views=",".join(over))
 
     def _total_infer_count(self):
         """Sum of completed-frame counters across foreground view handlers.
@@ -820,7 +995,7 @@ class ScheduleExecutor:
         # Immediately move to the next combo.
         QTimer.singleShot(0, self._after_stop)
 
-    def _commit_and_stay(self, combo):
+    def _commit_and_stay(self, combo, _reason="validated"):
         """Validation passed -> commit-and-stay: skip the remaining candidate
         phases and hold the committed placement for the rest of the scheduled
         time. This matches the paper's algorithm (a recovery episode completes
@@ -870,6 +1045,9 @@ class ScheduleExecutor:
         else:
             print(f"[Executor] commit-and-stay: committed '{combo}' (last phase; "
                   f"nothing to skip).")
+        _tlog("commit", combo=combo, reason=_reason, hold_s=hold_secs)
+        if _SHED:
+            self._shed_arm(combo, _reason, hold_secs)
 
     def _revert_to_best(self, current_combo):
         """Candidate budget exhausted (all N_cand validated, none committed).
@@ -890,7 +1068,7 @@ class ScheduleExecutor:
         if not obs:
             print(f"[Executor] exhausted: no candidate service-rate observations; "
                   f"holding current placement {current_combo}.")
-            self._commit_and_stay(current_combo)
+            self._commit_and_stay(current_combo, _reason="no_obs_hold_current")
             return
         best_combo, best = max(obs.items(), key=lambda kv: kv[1]["rate"])
         cur_sig = self._placement_signature(current_combo)
@@ -899,7 +1077,7 @@ class ScheduleExecutor:
         if best["sig"] == cur_sig:
             print(f"[Executor] best placement == current ({current_combo}); "
                   f"no transition needed (saving one delta).")
-            self._commit_and_stay(current_combo)
+            self._commit_and_stay(current_combo, _reason="hold_current")
             return
         # Transition to the best placement (adaptive hot-swap w/ backlog
         # preservation), then hold it for the remaining scheduled time.
@@ -913,6 +1091,11 @@ class ScheduleExecutor:
             except Exception:
                 pass
             self._duration_timer = None
+        if _PHASE_TS:
+            _bl = self._backlog_by_view()
+            _tlog("revert_start", frm=current_combo, to=best_combo, hold_s=hold_secs,
+                  backlog_total=sum(_bl.values()),
+                  backlog=",".join(f"{k}:{v}" for k, v in _bl.items()))
         try:
             # Same dispatch as _run_next: mode 1 -> adaptive hot-swap (backlog
             # preserved); mode 2 -> reactive. Falling back to the default
@@ -921,6 +1104,8 @@ class ScheduleExecutor:
                 self.schedule_file, best_combo,
                 adaptive=(self.adaptive_mode == 1),
                 reactive=(self.adaptive_mode == 2))
+            # hot-swaps finish asynchronously; their per-view apply_done follow.
+            _tlog("revert_done", to=best_combo)
             self._prev_running_combo = best_combo
             self._prev_placement_sig = best["sig"]
             print(f"[Executor] reverted to best placement '{best_combo}'; "
@@ -939,6 +1124,9 @@ class ScheduleExecutor:
         policy = self.combo_triggers.get(combo)
         if not policy:
             return
+        if _PHASE_TS and not getattr(self, '_t_controller_active', False):
+            self._t_controller_active = True
+            _tlog("controller_active", combo=combo, policy=policy)
         # Validation evaluates a *state change*. A candidate whose placement is
         # identical to the combo we just left is not a transition -- it is the
         # placement that already triggered the violation, so there is nothing new
@@ -956,6 +1144,7 @@ class ScheduleExecutor:
         if policy == "validate" and not os.environ.get("FSRR_NO_AUTOADVANCE"):
             prev_sig = getattr(self, '_prev_placement_sig', None)
             if prev_sig is not None and self._placement_signature(combo) == prev_sig:
+                _tlog("skip", combo=combo, reason="identical_placement")
                 self._qos_advance(
                     f"combo={combo} placement identical to the current "
                     f"(violating) placement; no transition to validate, "
@@ -971,6 +1160,12 @@ class ScheduleExecutor:
         poll_ms = 200
         eps = self.qos_epsilon
         entered_at = time.time()
+        # JSA I1/I3: arrivals/completions over the whole validation window (rejected
+        # arrivals included), for the record and for the shedding criterion.
+        _acct0 = self._acct_fg_totals() if _ACCT_ON else None
+        _mono0 = time.monotonic()
+        if policy == "validate":
+            _tlog("validate_start", combo=combo, T_v=self.qos_tv)
         poll_count = [0]
         # Completed-frame count at combo entry (for the no-dwell service-rate obs).
         entry_count = [self._total_infer_count()]
@@ -1020,6 +1215,8 @@ class ScheduleExecutor:
                 self._cand_obs[combo] = {"rate": svc,
                                          "sig": self._placement_signature(combo)}
                 is_last_nd = (self._index >= len(self._combinations) - 1)
+                _tlog("advance", combo=combo, v=f"{v:.4f}", elapsed=f"{elapsed_nd:.3f}",
+                      svc=("" if svc is None else f"{svc:.1f}"), last=int(is_last_nd))
                 reason = (f"no-dwell: V(t)={v:.3f} > eps={eps} in combo={combo} "
                           f"(svc_rate={'None' if svc is None else f'{svc:.1f}fps'}, "
                           f"no T_v observation)")
@@ -1099,6 +1296,25 @@ class ScheduleExecutor:
                   f"tail_drops={{{_drops_str}}} "
                   f"service_rate={'None' if svc_rate is None else f'{svc_rate:.1f}fps'} "
                   f"(post-T_v)")
+            if _PHASE_TS or _SHED:
+                _verdict = ("saturated" if saturated_views else
+                            "commit_v" if (v is not None and v <= eps) else
+                            "commit_slope" if (slope is not None and slope < -slope_th) else
+                            "v_gt_eps")
+                _mono1 = time.monotonic()
+                _rec = {"combo": combo, "verdict": _verdict, "t0": _mono0, "t1": _mono1,
+                        "q": self._current_backlog()}
+                if _acct0 is not None:
+                    _a1 = self._acct_fg_totals()
+                    _rec["d_arr"] = _a1[0] - _acct0[0]
+                    _rec["d_done"] = _a1[1] - _acct0[1]
+                self._last_validation = _rec
+                _tlog("validate_end", combo=combo, verdict=_verdict,
+                      v=("" if v is None else f"{v:.4f}"), slope=slope_str,
+                      svc=("" if svc_rate is None else f"{svc_rate:.1f}"),
+                      elapsed=f"{elapsed:.3f}", drops=_drops_str,
+                      q=_rec["q"], d_arr=_rec.get("d_arr", ""), d_done=_rec.get("d_done", ""),
+                      dt=f"{_mono1 - _mono0:.3f}")
             # Is this the last candidate in the search? If a validated candidate
             # fails AND there is nothing after it, the budget is exhausted:
             # revert to the best observed placement instead of default-committing
