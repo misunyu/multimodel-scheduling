@@ -633,7 +633,8 @@ class ScheduleExecutor:
         self._duration_timer.start(after_ms)
         if _PHASE_TS:
             _tlog("apply_done", scope="combo", combo=combo,
-                  path=_apply_path, timer_s=f"{after_ms / 1000.0:.3f}")
+                  path=_apply_path, timer_s=f"{after_ms / 1000.0:.3f}",
+                  run_s=(run_duration if _apply_path == "start_execution" else ""))
         # JSA I1/I2: a mode-0 phase whose next transition moves a model ends in a
         # stop-and-restart; flag it so the viewer can mark that halt (restart_start).
         if ((_PHASE_TS or _ACCT_ON) and self.adaptive_mode == 0 and self._viewer is not None
