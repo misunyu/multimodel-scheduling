@@ -1742,6 +1742,7 @@ class UnifiedViewer(QMainWindow):
                     _n = 0
                 if _n:
                     _ACCT.add(name.split('_')[0], "xfer_lost", _n)
+                    _tlog("xfer_lost", view=name.split('_')[0], n=_n, where="restart_outq")
             drain_queue(q, name)
         # Drain headless queues
         try:

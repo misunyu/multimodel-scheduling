@@ -67,6 +67,10 @@ class _RunAccounting:
         # view -> [{"q", "role" (in/out), "kind", "combo", "mono", "epoch"}]
         self.retired = {}
         self.xfer_active = 0      # hot-swap watchers still moving frames
+        # v4.1 F8: watchers launched (counted before the thread starts) and ended, so
+        # a waiter can tell "all launched swaps finished" without a start-up race
+        self.xfer_launched = 0
+        self.xfer_ended = 0
         self.frozen = None        # snapshot taken at the end of the run
 
     def add(self, view, field, n=1):
@@ -130,6 +134,11 @@ class _RunAccounting:
     def xfer_end(self):
         with self.lock:
             self.xfer_active -= 1
+            self.xfer_ended += 1
+
+    def xfer_launch(self):
+        with self.lock:
+            self.xfer_launched += 1
 
     def freeze(self, extra=None):
         """Counter snapshot at the end of the run (first call wins)."""
@@ -217,6 +226,25 @@ def _shed_drain(view, q):
 
 
 _shed_first_seen = False
+
+
+def _feeder_cfg_log(feeder, views, intervals, src_interval_s, at):
+    """v4.1 F9: one [T] feeder_cfg line per view whenever a feeder's rates are set
+    or changed (FSRR_PHASE_TS=1). Reads the feeder's values only. n_copies is the
+    batch one source step earns at this rate: max(1, ceil(rate * src_interval))."""
+    if not _PHASE_TS_VH:
+        return
+    import math
+    for v in sorted(views):
+        iv = intervals.get(v)
+        rate = (1.0 / iv) if iv else None
+        ncop = (max(1, math.ceil(rate * src_interval_s - 1e-9))
+                if (rate and src_interval_s and _RATE_REPLICATE) else (1 if rate else ""))
+        print(f"[T] {time.time():.3f} {time.monotonic():.3f} feeder_cfg view={v} feeder={feeder} "
+              f"rate={'' if rate is None else f'{rate:.3f}'} "
+              f"interval_s={'' if iv is None else f'{iv:.6f}'} "
+              f"src_interval_s={'' if not src_interval_s else f'{src_interval_s:.6f}'} "
+              f"n_copies={ncop} replicate={int(_RATE_REPLICATE)} at={at}", flush=True)
 
 
 def _deadline_ms(model_settings, view_name):
@@ -539,7 +567,10 @@ class VideoFeeder:
                 self.view_intervals[v] = None
         # Last enqueue timestamps per view
         self.last_enqueue_ts = {v: 0.0 for v in self.yolo_views}
-        
+        # v4.1 F9: source step (1/source fps), known once feed_queues has read the video
+        self._src_interval_s = None
+        _feeder_cfg_log("video", self.yolo_views, self.view_intervals, self._src_interval_s, "init")
+
     def update_intervals(self, model_settings):
         """Recalculate per-view enqueue intervals from updated model_settings at runtime."""
         self.model_settings = model_settings or self.model_settings
@@ -554,6 +585,8 @@ class VideoFeeder:
                 self.view_intervals[v] = interval
             except Exception:
                 self.view_intervals[v] = None
+        _feeder_cfg_log("video", self.yolo_views, self.view_intervals,
+                        getattr(self, '_src_interval_s', None), "update")
 
     def swap_view_queue(self, view_name, new_queue):
         """Thread-safe swap of the frame queue for a view (used by adaptive deploy)."""
@@ -592,6 +625,8 @@ class VideoFeeder:
             cap.release()
         except Exception as e:
             print(f"[feed_queues] Failed to read FPS, using default 30.0: {e}")
+        self._src_interval_s = 1.0 / source_fps
+        _feeder_cfg_log("video", self.yolo_views, self.view_intervals, self._src_interval_s, "src")
         min_sleep = max(0.001, 1.0 / (source_fps * 2.0))  # small sleep to avoid busy loop
 
         while not self.shutdown_flag.is_set() and not global_exit_flag:
@@ -705,6 +740,10 @@ class ResnetImageFeeder:
             self._images = []
         if not self._images:
             print("[ResnetImageFeeder] No images found. Feeder will be idle.")
+        _feeder_cfg_log("image", self.resnet_views, self.view_intervals, self._LOOP_SLEEP_S, "init")
+
+    # loop step of feed_queues (its min_sleep); v4.1 F9 reads it for the feeder_cfg line
+    _LOOP_SLEEP_S = 0.005
 
     def update_intervals(self, model_settings):
         """Recalculate per-view enqueue intervals from updated model_settings at runtime."""
@@ -720,6 +759,7 @@ class ResnetImageFeeder:
                 self.view_intervals[v] = interval
             except Exception:
                 self.view_intervals[v] = self.default_interval_sec
+        _feeder_cfg_log("image", self.resnet_views, self.view_intervals, self._LOOP_SLEEP_S, "update")
 
     def swap_view_queue(self, view_name, new_queue):
         """Thread-safe swap of the frame queue for a view (used by adaptive deploy)."""
@@ -762,7 +802,7 @@ class ResnetImageFeeder:
         global_exit_flag = False
         # Track last enqueue time per view
         last_ts = {v: 0.0 for v in self.resnet_views}
-        min_sleep = 0.005
+        min_sleep = self._LOOP_SLEEP_S
         while not self.shutdown_flag.is_set() and not global_exit_flag:
             now = time.time()
             try:

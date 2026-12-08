@@ -26,6 +26,9 @@ from view_handlers import ACCT as _ACCT, _ACCT_ON, _SHED, _deadline_ms
 # Default OFF; with every FSRR_* switch off the executor behaves and prints exactly
 # as at 12b77b4.
 _PHASE_TS = os.environ.get("FSRR_PHASE_TS", "0") == "1"
+# v4.1 F8: a revert also moves the background LLM back (bg.sync to the revert target,
+# before the vision hot-swap, as _run_next does). Default OFF.
+_REVERT_BG_SYNC = os.environ.get("FSRR_REVERT_BG_SYNC", "0") == "1"
 
 
 def _tlog(event, **kv):
@@ -1284,6 +1287,13 @@ class ScheduleExecutor:
                   backlog_total=sum(_bl.values()),
                   backlog=",".join(f"{k}:{v}" for k, v in _bl.items()))
         try:
+            if _REVERT_BG_SYNC:
+                # v4.1 F8: same call and order as _run_next -- background placement
+                # first (blocks until the moved child has loaded), then vision.
+                try:
+                    self._bg.sync(self._generative_entries(best_combo))
+                except Exception as e:
+                    print(f"[Executor] background sync error: {e}")
             # Same dispatch as _run_next: mode 1 -> adaptive hot-swap (backlog
             # preserved); mode 2 -> reactive. Falling back to the default
             # stop+restart path would cold-start the workers and discard backlog.
@@ -1291,10 +1301,14 @@ class ScheduleExecutor:
                 self.schedule_file, best_combo,
                 adaptive=(self.adaptive_mode == 1),
                 reactive=(self.adaptive_mode == 2))
-            # hot-swaps finish asynchronously; their per-view apply_done follow.
-            _tlog("revert_done", to=best_combo)
-            if _PHASE_TS:
-                self._placement_check_settled("revert", best_combo)
+            if _REVERT_BG_SYNC and _ACCT_ON:
+                # revert_done = vision hot-swaps finished (LLM is already ready)
+                self._revert_done_when_swapped(best_combo, _ACCT.xfer_launched)
+            else:
+                # hot-swaps finish asynchronously; their per-view apply_done follow.
+                _tlog("revert_done", to=best_combo)
+                if _PHASE_TS:
+                    self._placement_check_settled("revert", best_combo)
             self._prev_running_combo = best_combo
             self._prev_placement_sig = best["sig"]
             print(f"[Executor] reverted to best placement '{best_combo}'; "
@@ -1306,6 +1320,25 @@ class ScheduleExecutor:
         self._duration_timer.setSingleShot(True)
         self._duration_timer.timeout.connect(self._after_stop)
         self._duration_timer.start(hold_secs * 1000)
+
+    def _revert_done_when_swapped(self, combo, launched, limit_s=10.0):
+        """v4.1 F8: print revert_done once every hot-swap watcher launched so far has
+        ended (ACCT.xfer_ended >= launched; polled every 5 ms in a side thread, at most
+        limit_s), then the revert placement check. Records only."""
+        import threading as _th
+        t0 = time.monotonic()
+
+        def _wait():
+            while _ACCT.xfer_ended < launched and time.monotonic() - t0 < limit_s:
+                time.sleep(0.005)
+            ok = _ACCT.xfer_ended >= launched
+            _tlog("revert_done", to=combo, swapped=("yes" if ok else "timeout"),
+                  wait_ms=f"{(time.monotonic() - t0) * 1000:.0f}")
+            if _PHASE_TS:
+                self._placement_check("revert", combo,
+                                      waited_s=f"{time.monotonic() - t0:.3f}")
+
+        _th.Thread(target=_wait, name="revert_done_waiter", daemon=True).start()
 
     def _maybe_start_qos_trigger(self, combo):
         self._qos_advance_fired = False

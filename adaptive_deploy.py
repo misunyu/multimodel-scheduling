@@ -392,6 +392,8 @@ class AdaptiveDeployManager:
                   out_lost=(_out_lost if _ACCT_ON else ""))
 
         watcher = Thread(target=_watcher, name=f"adaptive_watcher_{vname}", daemon=True)
+        if _ACCT_ON:
+            _ACCT.xfer_launch()
         watcher.start()
 
     # ------------------------------------------------------------------
@@ -407,6 +409,7 @@ class AdaptiveDeployManager:
             ev.set()
         if proc is not None and proc.is_alive():
             proc.join(timeout=3.0)
+        _n = ""
         if _ACCT_ON:
             _n = (_qlen(getattr(v, f"{vname}_frame_queue", None))
                   + _qlen(getattr(v, _output_queue_attr(vname), None)))
@@ -416,7 +419,7 @@ class AdaptiveDeployManager:
         self._drain(getattr(v, f"{vname}_frame_queue", None))
         self._drain(getattr(v, _output_queue_attr(vname), None))
         print(f"[AdaptiveDeploy] {vname}: stopped (no longer used)")
-        _tlog("apply_done", scope="view", view=vname, kind="stop")
+        _tlog("apply_done", scope="view", view=vname, kind="stop", lost=_n)
 
     # ------------------------------------------------------------------
     # Internal: start a fresh view worker (view newly used)
