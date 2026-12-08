@@ -45,11 +45,17 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
 
+    import time as _tm
+    _t_load0 = _tm.time()
     try:
         from runtime.llm_engine import LLMEngine
         engine = LLMEngine(args.model, args.device, max_new_tokens=args.max_new_tokens)
     except Exception as e:
         print(f"{tag} load FAILED: {type(e).__name__}: {e}", flush=True)
+        # v3.4 F3: the ready file below is still written ("failed"); record the outcome.
+        _tlog("bg_sync_ready", side="child", model=args.model, device=args.device,
+              outcome="load_failed", load_ms=f"{(_tm.time() - _t_load0) * 1000:.0f}",
+              error=type(e).__name__, pid=os.getpid())
         # Still signal ready so the parent does not block for the full timeout.
         try:
             open(args.ready, "w").write("failed")
@@ -63,7 +69,7 @@ def main() -> int:
     except Exception:
         pass
     _tlog("bg_sync_ready", side="child", model=args.model, device=args.device,
-          load_ms=f"{engine.load_ms:.0f}", pid=os.getpid())
+          outcome="loaded", load_ms=f"{engine.load_ms:.0f}", pid=os.getpid())
 
     # A VLM (qwen2_vl) needs an image input; the mobilint NPU build errors on a
     # None image. The background job only exists to generate continuously and
@@ -89,9 +95,24 @@ def main() -> int:
             except Exception:
                 pass
 
+    _first = True
     while not stop["flag"]:
         try:
-            engine.infer(frame=dummy_frame, max_new_tokens=args.max_new_tokens)
+            _r = engine.infer(frame=dummy_frame, max_new_tokens=args.max_new_tokens)
+            if _first:
+                # v3.4 F3: no per-token record exists; the first generate() call that
+                # returns tokens on this device is recorded. gen_start = return time
+                # minus its total_ms; the first token lies inside that call.
+                _first = False
+                try:
+                    _tot = float(_r.get("total_ms", 0.0))
+                    _tlog("bg_first_token", side="child", model=args.model, device=args.device,
+                          basis="first_generate_return", n_out=_r.get("n_out", ""),
+                          total_ms=f"{_tot:.0f}",
+                          gen_start_mono=f"{_tm.monotonic() - _tot / 1000.0:.3f}",
+                          pid=os.getpid())
+                except Exception:
+                    pass
         except Exception as e:
             print(f"{tag} infer error: {type(e).__name__}: {e}", flush=True)
             break

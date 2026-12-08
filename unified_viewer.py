@@ -49,7 +49,7 @@ import threading
 # Import local modules
 from utils import get_cpu_metrics, create_x_image, convert_cv_to_qt
 from view_handlers import ModelSignals, YoloViewHandler, ResNetViewHandler, VideoFeeder, ResnetImageFeeder
-from view_handlers import ACCT as _ACCT, _ACCT_CUM, _ACCT_ON, _SHED
+from view_handlers import ACCT as _ACCT, _ACCT_CUM, _ACCT_ON, _SHED, mark_first_done as _mark_first_done
 from model_processors import (
     video_reader_process,
     run_yolo_cpu_process,
@@ -645,6 +645,15 @@ class UnifiedViewer(QMainWindow):
         # of dropping instantly, which is what T_stable = Q/(mu*-lambda) predicts.
         # Output queues stay at 1 (they gate display, not arrival buffering).
         _fb = _frame_buffer()
+        if _ACCT_ON:
+            # v3.4 F1: the output queues below are recreated each phase; keep the
+            # replaced ones until the run ends (a stopped worker may still put into
+            # one after the stop-time drain).
+            for _vn, _on in (("view1", "view1_output_queue"), ("view2", "view2_output_queue"),
+                             ("view3", "view3_result_queue"), ("view4", "view4_result_queue")):
+                _oq = getattr(self, _on, None)
+                if _oq is not None and getattr(self, f"{_vn}_process", None) is not None:
+                    _ACCT.retire(_vn, _oq, "out", "restart", getattr(self, 'current_combination', ''))
         if not hasattr(self, 'video_frame_queue') or self.video_frame_queue is None:
             self.video_frame_queue = Queue(maxsize=_fb)
         self.video_shutdown_event = Event()
@@ -672,6 +681,15 @@ class UnifiedViewer(QMainWindow):
             self.view4_frame_queue = Queue(maxsize=_fb)
         self.view4_result_queue = Queue(maxsize=1)
         self.view4_shutdown_event = Event()
+        if _PHASE_TS and getattr(self, '_restart_pending', False):
+            # v3.4 F3: first completion of each view after a mode-0 restart
+            for _vn, _oq in (("view1", self.view1_output_queue), ("view2", self.view2_output_queue),
+                             ("view3", self.view3_result_queue), ("view4", self.view4_result_queue)):
+                _ms = (getattr(self, 'model_settings', None) or {}).get(_vn) or {}
+                if _ms.get('model'):
+                    _mark_first_done(_oq, combo=getattr(self, 'current_combination', ''),
+                                     model=_ms.get('model', ''), device=_ms.get('execution', ''),
+                                     path="restart")
 
         # Initialize a dictionary to track which views are running YOLO models (need video frames)
         self.yolo_views = set()
@@ -959,6 +977,11 @@ class UnifiedViewer(QMainWindow):
                 existing_vf.yolo_views = set(self.yolo_views)
                 with existing_vf._queue_lock:
                     for vn, q in view_frame_queues.items():
+                        if _ACCT_ON:
+                            _old = existing_vf.view_frame_queues.get(vn)
+                            if _old is not None and _old is not q and vn in self.yolo_views:
+                                _ACCT.retire(vn, _old, "in", "restart",
+                                             getattr(self, 'current_combination', ''))
                         existing_vf.view_frame_queues[vn] = q
                 existing_vf.update_intervals(self.model_settings)
         # If there are no YOLO views in this phase but a feeder exists from a
@@ -984,6 +1007,11 @@ class UnifiedViewer(QMainWindow):
             existing_rf.resnet_views = set(self.resnet_views)
             with existing_rf._queue_lock:
                 for vn, q in view_frame_queues.items():
+                    if _ACCT_ON:
+                        _old = existing_rf.view_frame_queues.get(vn)
+                        if _old is not None and _old is not q and vn in self.resnet_views:
+                            _ACCT.retire(vn, _old, "in", "restart",
+                                         getattr(self, 'current_combination', ''))
                     existing_rf.view_frame_queues[vn] = q
             existing_rf.update_intervals(self.model_settings)
 
@@ -1579,6 +1607,12 @@ class UnifiedViewer(QMainWindow):
             self._restart_expected = False
             self._restart_pending = True
             _tlog("restart_start", combo=getattr(self, 'current_combination', ''))
+        elif getattr(self, '_final_stop_hook', None) is not None:
+            # v3.4 F1/F3: not a restart halt -> the run's end; record before stopping
+            try:
+                self._final_stop_hook()
+            except Exception as _e:
+                print(f"[UnifiedViewer] final stop hook error: {_e}")
         # Mark run inactive immediately to avoid duplicate starts racing during stop
         try:
             self._run_active = False
@@ -1979,10 +2013,18 @@ class UnifiedViewer(QMainWindow):
                 if _ACCT_ON:
                     _vs_nr, _n_nr = 0.0, 0
                     for _vn in sched:
-                        _li2 = _ACCT.mean_latency(_vn, _ELL_DELTA, now=_nowv)
+                        _h2 = getattr(self, f"{_vn}_handler", None)
+                        # v3.4 F2: same `now` (and the same last frame) that this
+                        # view's v_score term used; fall back to _nowv only when the
+                        # handler has not computed a window yet.
+                        _sp = getattr(_h2, '_wl_span', None) if _h2 is not None else None
+                        if _sp is not None:
+                            _li2 = _ACCT.mean_latency(_vn, _ELL_DELTA, now=_sp[0],
+                                                      upto=(_sp[1] if _sp[1] is not None else _sp[0]))
+                        else:
+                            _li2 = _ACCT.mean_latency(_vn, _ELL_DELTA, now=_nowv)
                         if _li2 is None or _li2 <= 0:
                             continue
-                        _h2 = getattr(self, f"{_vn}_handler", None)
                         _ms2 = ((getattr(_h2, 'model_settings', None) or {}).get(_vn, {})
                                 if _h2 is not None else (self.model_settings or {}).get(_vn, {}))
                         _lslo2 = (float(_ms2['slo_ms']) if _ms2.get('slo_ms') is not None
@@ -2047,7 +2089,8 @@ class UnifiedViewer(QMainWindow):
                                 for _vn in ("view1", "view2", "view3", "view4"):
                                     _hdr += [f'{_vn}_{k}' for k in (
                                         'arrived_cum', 'done_cum', 'late_cum', 'qfull_cum',
-                                        'policy_cum', 'xfer_lost_cum', 'qlen', 'acct_gap')]
+                                        'policy_cum', 'xfer_lost_cum', 'qlen', 'retired_pending',
+                                        'acct_gap')]
                             _w.writerow(_hdr)
                         _row = [
                             datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -2063,11 +2106,13 @@ class UnifiedViewer(QMainWindow):
                                      "" if _v_nr is None else f"{_v_nr:.6f}"]
                             for _vn in ("view1", "view2", "view3", "view4"):
                                 _c = _ACCT.get(_vn)
-                                # arrived = done + qfull + policy + xfer_lost + qlen + in-flight
+                                _rp = _ACCT.retired_pending(_vn)
+                                # arrived = done + qfull + policy + xfer_lost + qlen
+                                #           + retired_pending (v3.4 F1) + in-flight
                                 _gap = (_c['arrived'] - _c['done'] - _c['qfull'] - _c['policy']
-                                        - _c['xfer_lost'] - _q[_vn])
+                                        - _c['xfer_lost'] - _q[_vn] - _rp)
                                 _row += [_c['arrived'], _c['done'], _c['late'], _c['qfull'],
-                                         _c['policy'], _c['xfer_lost'], _q[_vn], _gap]
+                                         _c['policy'], _c['xfer_lost'], _q[_vn], _rp, _gap]
                         _w.writerow(_row)
         except Exception as _e:
             pass

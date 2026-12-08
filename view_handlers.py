@@ -62,6 +62,12 @@ class _RunAccounting:
         # (monotonic_ts, e2e_ms) per view, never cleared by a reset; trimmed to
         # the last 10 s so it stays small (V uses 0.2 s, the SLO check 3 s).
         self.lat = {}
+        # v3.4 F1: queues that a transition replaced, kept (never read from, never
+        # drained) until the run ends so what is left in them can be counted.
+        # view -> [{"q", "role" (in/out), "kind", "combo", "mono", "epoch"}]
+        self.retired = {}
+        self.xfer_active = 0      # hot-swap watchers still moving frames
+        self.frozen = None        # snapshot taken at the end of the run
 
     def add(self, view, field, n=1):
         with self.lock:
@@ -72,6 +78,70 @@ class _RunAccounting:
         with self.lock:
             return dict(self.c.get(view) or dict.fromkeys(ACCT_FIELDS, 0))
 
+    def retire(self, view, q, role, kind, combo=""):
+        if q is None:
+            return
+        with self.lock:
+            lst = self.retired.setdefault(view, [])
+            if any(r["q"] is q for r in lst):
+                return
+            lst.append({"q": q, "role": role, "kind": kind, "combo": combo,
+                        "mono": time.monotonic(), "epoch": time.time()})
+
+    def retired_pending(self, view):
+        """Frames sitting in this view's replaced queues right now (input + output)."""
+        with self.lock:
+            lst = list(self.retired.get(view) or ())
+        n = 0
+        for r in lst:
+            try:
+                n += int(r["q"].qsize())
+            except Exception:
+                pass
+        return n
+
+    def retired_detail(self, view):
+        """Per replaced queue: what is left in it, with the enqueue timestamps of the
+        input frames read in place (q.queue under q.mutex; nothing is taken out)."""
+        with self.lock:
+            lst = list(self.retired.get(view) or ())
+        out = []
+        for r in lst:
+            q = r["q"]
+            ts = []
+            try:
+                with q.mutex:
+                    items = list(q.queue)
+            except Exception:
+                items = []
+            if r["role"] == "in":
+                for it in items:
+                    if isinstance(it, tuple) and len(it) == 2 and isinstance(it[1], float):
+                        ts.append(round(it[1], 4))
+            out.append({"role": r["role"], "kind": r["kind"], "combo": r["combo"],
+                        "mono": round(r["mono"], 3), "epoch": round(r["epoch"], 3),
+                        "n": len(items), "enq_ts": ts})
+        return out
+
+    def xfer_begin(self):
+        with self.lock:
+            self.xfer_active += 1
+
+    def xfer_end(self):
+        with self.lock:
+            self.xfer_active -= 1
+
+    def freeze(self, extra=None):
+        """Counter snapshot at the end of the run (first call wins)."""
+        with self.lock:
+            if self.frozen is not None:
+                return
+            self.frozen = {"mono": time.monotonic(), "epoch": time.time(),
+                           "xfer_active": self.xfer_active,
+                           "c": {v: dict(d) for v, d in self.c.items()}}
+            if extra:
+                self.frozen.update(extra)
+
     def record(self, view, ts, e2e_ms):
         with self.lock:
             w = self.lat.setdefault(view, deque())
@@ -79,14 +149,42 @@ class _RunAccounting:
             while w and w[0][0] < ts - 10.0:
                 w.popleft()
 
-    def mean_latency(self, view, window_s, now=None):
+    def mean_latency(self, view, window_s, now=None, upto=None):
+        """Mean e2e over [now - window_s, upto] (upto=None: no upper bound)."""
         now = time.monotonic() if now is None else now
         with self.lock:
-            vals = [e for t, e in (self.lat.get(view) or ()) if t >= now - window_s]
+            vals = [e for t, e in (self.lat.get(view) or ())
+                    if t >= now - window_s and (upto is None or t <= upto)]
         return (sum(vals) / len(vals)) if vals else None
 
 
 ACCT = _RunAccounting()
+
+# v3.4 F3: first completion on a queue a transition just installed (FSRR_PHASE_TS=1).
+_PHASE_TS_VH = os.environ.get("FSRR_PHASE_TS", "0") == "1"
+_FIRST_DONE = {}
+_first_done_lock = threading.Lock()
+
+
+def mark_first_done(q, **meta):
+    """Arm a one-shot `first_done` event for the first result read from queue q."""
+    if not _PHASE_TS_VH or q is None:
+        return
+    with _first_done_lock:
+        _FIRST_DONE[id(q)] = (q, meta)
+
+
+def _first_done_check(view, q):
+    if not _FIRST_DONE:
+        return
+    with _first_done_lock:
+        ent = _FIRST_DONE.get(id(q))
+        if ent is None or ent[0] is not q:
+            return
+        del _FIRST_DONE[id(q)]
+    kvs = " ".join(f"{k}={str(v).replace(' ', '')}" for k, v in ent[1].items())
+    print(f"[T] {time.time():.3f} {time.monotonic():.3f} first_done view={view} {kvs}".rstrip(),
+          flush=True)
 
 
 def _acct_complete(view, model_settings, e2e_ms, ts):
@@ -111,6 +209,14 @@ def _shed_drain(view, q):
             break
     if n:
         ACCT.add(view, "policy", n)
+        global _shed_first_seen
+        if _PHASE_TS_VH and not _shed_first_seen:
+            _shed_first_seen = True
+            print(f"[T] {time.time():.3f} {time.monotonic():.3f} shed_first_drop view={view} n={n}",
+                  flush=True)
+
+
+_shed_first_seen = False
 
 
 def _deadline_ms(model_settings, view_name):
@@ -217,6 +323,14 @@ class ViewHandler:
             w = self._lat_win
             while w and w[0][0] < cutoff:
                 w.popleft()
+            if _ACCT_ON:
+                # v3.4 F2: remember the exact span this value covered so the
+                # no-reset copy (ACCT) can be averaged over the same frames.
+                items = list(w)
+                self._wl_span = (now, items[-1][0] if items else None)
+                if not items:
+                    return None
+                return sum(e for _, e in items) / len(items)
             if not w:
                 return None
             return sum(e for _, e in w) / len(w)
@@ -276,7 +390,8 @@ class YoloViewHandler(ViewHandler):
         while not self.shutdown_flag.is_set() and not global_exit_flag:
             try:
                 # For YOLO models, the result queue contains (frame, infer_time[, wait_ms])
-                item = self.result_queue.get(timeout=1)
+                _rq = self.result_queue
+                item = _rq.get(timeout=1)
                 if isinstance(item, tuple) and len(item) == 3:
                     frame, infer_time, wait_ms = item
                 else:
@@ -305,6 +420,8 @@ class YoloViewHandler(ViewHandler):
                     # Record per-frame end-to-end latency into the Delta window
                     # (paper ell_i). Lifetime avg_wait/avg_infer stay for reporting.
                     self.record_latency(float(infer_time) + float(wait_ms or 0.0))
+                    if _PHASE_TS_VH:
+                        _first_done_check(self.view_name, _rq)
                     # Update wait statistics if available
                     if wait_ms is not None:
                         self.total_wait_ms += float(wait_ms)
@@ -337,7 +454,8 @@ class ResNetViewHandler(ViewHandler):
                 # For ResNet models, the result queue contains
                 # (frame, class_name, infer_time[, wait_ms]). wait_ms was added
                 # so v(t) can include queue-wait latency.
-                item = self.result_queue.get(timeout=1)
+                _rq = self.result_queue
+                item = _rq.get(timeout=1)
                 if isinstance(item, tuple) and len(item) == 4:
                     frame, class_name, infer_time, wait_ms = item
                 else:
@@ -366,6 +484,8 @@ class ResNetViewHandler(ViewHandler):
                     # Record per-frame end-to-end latency into the Delta window
                     # (paper ell_i). Lifetime avg_wait/avg_infer stay for reporting.
                     self.record_latency(float(infer_time) + float(wait_ms or 0.0))
+                    if _PHASE_TS_VH:
+                        _first_done_check(self.view_name, _rq)
                     # Update wait statistics if available
                     if wait_ms is not None:
                         self.total_wait_ms += float(wait_ms)

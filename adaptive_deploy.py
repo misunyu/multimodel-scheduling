@@ -13,7 +13,7 @@ import yaml
 from threading import Event, Thread
 from queue import Queue
 
-from view_handlers import ACCT as _ACCT, _ACCT_ON
+from view_handlers import ACCT as _ACCT, _ACCT_ON, mark_first_done as _mark_first_done
 
 # JSA I1: phase timestamps (same format as unified_viewer._tlog). Default OFF.
 _PHASE_TS = os.environ.get("FSRR_PHASE_TS", "0") == "1"
@@ -319,6 +319,15 @@ class AdaptiveDeployManager:
 
         # Watcher thread: waits for ready, then atomically swaps queues
         def _watcher():
+            if _ACCT_ON:
+                _ACCT.xfer_begin()
+            try:
+                _watcher_body()
+            finally:
+                if _ACCT_ON:
+                    _ACCT.xfer_end()
+
+        def _watcher_body():
             ready_event.wait()  # blocks until model loaded
             print(f"[AdaptiveDeploy] {vname}: new worker ready, switching queues")
 
@@ -329,11 +338,21 @@ class AdaptiveDeployManager:
 
             # 2. Swap feeder input queue (thread-safe via lock)
             self._swap_feeder_queue(vname, new_cfg, new_frame_q)
+            if _ACCT_ON:
+                # v3.4 F1: keep the replaced input queue until the run ends
+                _ACCT.retire(vname, old_frame_q, "in", "hot_swap",
+                             getattr(v, 'requested_combination', ''))
 
             # 3. Swap handler output queue (atomic under GIL)
             handler = getattr(v, f"{vname}_handler", None)
             if handler is not None:
+                _mark_first_done(new_output_q, combo=getattr(v, 'requested_combination', ''),
+                                 model=new_cfg.get("model", ""), device=new_cfg.get("execution", "cpu"),
+                                 path="hot_swap")
                 handler.result_queue = new_output_q
+                if _ACCT_ON:
+                    _ACCT.retire(vname, old_output_q, "out", "hot_swap",
+                                 getattr(v, 'requested_combination', ''))
 
             # 4. Stop old worker
             if old_shutdown is not None:
@@ -416,6 +435,11 @@ class AdaptiveDeployManager:
             frame_q = Queue(maxsize=_frame_buffer())
         output_q = Queue(maxsize=1)
         shutdown_ev = Event()
+        if _ACCT_ON:
+            _ACCT.retire(vname, getattr(v, _output_queue_attr(vname), None), "out", "fresh",
+                         getattr(v, 'requested_combination', ''))
+        _mark_first_done(output_q, combo=getattr(v, 'requested_combination', ''),
+                         model=cfg.get("model", ""), device=cfg.get("execution", "cpu"), path="fresh")
 
         setattr(v, f"{vname}_frame_queue", frame_q)
         setattr(v, _output_queue_attr(vname), output_q)

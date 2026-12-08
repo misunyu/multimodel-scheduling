@@ -15,6 +15,7 @@ import yaml
 import json
 import signal
 import time
+import math
 from typing import List
 from PyQt5.QtWidgets import QApplication
 from PyQt5.QtCore import QTimer, Qt
@@ -476,6 +477,10 @@ class ScheduleExecutor:
                 self._viewer.executor_only = bool(getattr(self, '_selected_combo', None))
             except Exception:
                 pass
+            if _ACCT_ON or _PHASE_TS:
+                # v3.4 F1/F3: the viewer calls this on a stop that is not a restart
+                # halt (= the run's end), before any worker is stopped.
+                self._viewer._final_stop_hook = self._end_of_run
 
         # Pass shared results path to the viewer so all combinations append to the same run file
         try:
@@ -688,6 +693,95 @@ class ScheduleExecutor:
                 pass
             self._qos_poll_timer = None
 
+    def _placement_check(self, at, combo, waited_s=""):
+        """v3.4 F3: target vs actual device per view and per background model.
+        Actual = the device of the worker thread currently installed on the viewer
+        (its target function run_<kind>_<dev>_process) and of the live background
+        child (BackgroundManager._procs; its ready file says loaded/failed). Read only."""
+        import re as _re
+        cfg = (getattr(self, '_schedules_cache', None) or {}).get(combo) or {}
+        tv, tb = {}, {}
+        import model_registry as _reg
+        for e in cfg.values():
+            if not isinstance(e, dict):
+                continue
+            m = str(e.get('model', '') or '')
+            d = str(e.get('execution', '') or '').strip().lower()
+            try:
+                llm = _reg.is_llm_like(m)
+            except Exception:
+                llm = False
+            if llm:
+                tb[m] = d
+            else:
+                tv[str(e.get('display', '')).strip().lower()] = (m, d)
+        parts, res = [], []
+        for vn in ("view1", "view2", "view3", "view4"):
+            if vn not in tv:
+                continue
+            m, d = tv[vn]
+            proc = getattr(self._viewer, f"{vn}_process", None) if self._viewer else None
+            fn = getattr(proc, '_target', None)
+            mm = _re.match(r"run_\w+?_(cpu|gpu|npu)_process$", getattr(fn, '__name__', '') or '')
+            if proc is None or mm is None:
+                act, r = "unknown", "unknown"
+            else:
+                act = mm.group(1) + ("" if proc.is_alive() else "(dead)")
+                r = "match" if (act == d) else "mismatch"
+            parts.append(f"{vn}:{m}:{d}>{act}")
+            res.append(r)
+        bparts = []
+        procs = getattr(getattr(self, '_bg', None), '_procs', None)
+        for m, d in sorted(tb.items()):
+            if procs is None or not getattr(self._bg, 'enabled', False):
+                act, r = "unknown", "unknown"
+            elif m not in procs:
+                act, r = "none", "mismatch"
+            else:
+                dev, pr, ready = procs[m]
+                try:
+                    content = open(ready).read().strip() if os.path.exists(ready) else "not_ready"
+                except Exception:
+                    content = "unknown"
+                alive = pr.poll() is None
+                act = f"{dev}" + ("" if alive else "(exited)") + ("" if content == "ready" else f"({content})")
+                r = "match" if (dev == d and alive and content == "ready") else "mismatch"
+            bparts.append(f"{m}:{d}>{act}")
+            res.append(r)
+        result = ("unknown" if "unknown" in res else "mismatch" if "mismatch" in res else "match")
+        _tlog("placement_check", at=at, combo=combo, result=result, views=",".join(parts) or "none",
+              bg=",".join(bparts) or "none", waited_s=waited_s)
+
+    def _placement_check_settled(self, at, combo, t0=None, limit_s=10.0):
+        """Run _placement_check once the asynchronous hot-swaps of this transition
+        have finished moving frames (ACCT.xfer_active == 0), polling every 100 ms
+        on the Qt loop, at most limit_s."""
+        t0 = time.monotonic() if t0 is None else t0
+        if _ACCT_ON and _ACCT.xfer_active > 0 and time.monotonic() - t0 < limit_s:
+            QTimer.singleShot(100, lambda: self._placement_check_settled(at, combo, t0, limit_s))
+            return
+        self._placement_check(at, combo, waited_s=(f"{time.monotonic() - t0:.3f}" if _ACCT_ON
+                                                   else "unknown"))
+
+    def _controller_lslo_str(self):
+        """v3.4 F3: the L_SLO the controller's V uses per view (reactive_deploy.
+        _collect_vscore: 1000/infps from the handler's model_settings). Read only."""
+        out = []
+        vw = getattr(self._viewer, 'views_without_model', set()) if self._viewer else set()
+        for vn in ("view1", "view2", "view3", "view4"):
+            if vn in vw:
+                continue
+            h = getattr(self._viewer, f"{vn}_handler", None) if self._viewer else None
+            if h is None:
+                continue
+            try:
+                ms = getattr(h, 'model_settings', None) or {}
+                infps = float((ms.get(vn) or {}).get('infps', 10.0) or 10.0)
+                out.append(f"{vn}:{(1000.0 / infps if infps > 0 else 100.0):.3f}")
+            except Exception:
+                out.append(f"{vn}:?")
+        return ",".join(out)
+
     def _current_vscore(self):
         if self._viewer is None:
             return None
@@ -822,6 +916,8 @@ class ScheduleExecutor:
         """Emit the final frame-accounting line for the transition-losslessness
         audit. Gated by FSRR_ACCT so default runs are unchanged. Per view:
         enqueued / completed(handler infer_count) / dropped / residual(qsize)."""
+        if _PHASE_TS and not _ACCT_ON:
+            self._end_of_run()
         if _ACCT_ON:
             self._dump_accounting2()
         if not os.environ.get("FSRR_ACCT"):
@@ -847,20 +943,91 @@ class ScheduleExecutor:
         arrived = enqueued + qfull; arrived = done + qfull + policy + xfer_lost +
         residual + gap (gap = in flight or uncounted). The [ACCT] line is unchanged."""
         try:
+            self._end_of_run()
             enq = self._current_enqueues()
             for v in ("view1", "view2", "view3", "view4"):
                 c = _ACCT.get(v)
                 fq = getattr(self._viewer, f"{v}_frame_queue", None) if self._viewer else None
                 resid = int(fq.qsize()) if fq is not None else 0
+                rp = _ACCT.retired_pending(v)
                 gap = (c["arrived"] - c["done"] - c["qfull"] - c["policy"]
-                       - c["xfer_lost"] - resid)
+                       - c["xfer_lost"] - resid - rp)
                 print(f"[ACCT2] {v}: arrived={c['arrived']} enqueued={enq.get(v, 0)} "
                       f"qfull={c['qfull']} policy={c['policy']} xfer_lost={c['xfer_lost']} "
-                      f"done={c['done']} late={c['late']} residual={resid} gap={gap} "
+                      f"done={c['done']} late={c['late']} residual={resid} retired_pending={rp} gap={gap} "
                       f"enq_check(arrived-qfull-enqueued)={c['arrived'] - c['qfull'] - enq.get(v, 0)}",
                       flush=True)
         except Exception as ex:
             print(f"[ACCT2] error: {ex}", flush=True)
+
+    def _end_of_run(self):
+        """v3.4 F1/F3: the run ends now (first call wins). placement_check at=end,
+        then the counter snapshot with the live input/output queue lengths of the
+        same instant. Called by the viewer's final stop (before workers stop) and by
+        _dump_accounting (end paths that stop the viewer afterwards)."""
+        if getattr(self, '_t_end_done', False):
+            return
+        self._t_end_done = True
+        if _PHASE_TS:
+            try:
+                self._placement_check("end", getattr(self, '_prev_running_combo', None) or "")
+            except Exception as _e:
+                print(f"[Executor] placement_check error: {_e}")
+        if _ACCT_ON:
+            _live = {}
+            for v in ("view1", "view2", "view3", "view4"):
+                fq = getattr(self._viewer, f"{v}_frame_queue", None) if self._viewer else None
+                oq = getattr(self._viewer, ("%s_output_queue" if v in ("view1", "view2")
+                                            else "%s_result_queue") % v, None) if self._viewer else None
+                _live[v] = {"qlen": int(fq.qsize()) if fq is not None else 0,
+                            "outq": int(oq.qsize()) if oq is not None else 0}
+            _ACCT.freeze({"live": _live})
+
+    def _acct_final(self, wait_s=10.0):
+        """v3.4 F1: one [ACCT_FINAL] line after the Qt loop has exited. Feeders and
+        workers are stopped first and in-progress hot-swap transfers are waited for
+        (up to wait_s); what is then left in the replaced queues is confirmed lost and
+        added to xfer_lost. Counters are the end-of-run snapshot (freeze)."""
+        import json as _json
+        vw = self._viewer
+        try:
+            if vw is not None:
+                fl = getattr(vw, 'feeder_shutdown_flag', None)
+                if fl is not None:
+                    fl.set()
+                for v in ("view1", "view2", "view3", "view4"):
+                    ev = getattr(vw, f"{v}_shutdown_event", None)
+                    if ev is not None:
+                        ev.set()
+        except Exception:
+            pass
+        t0 = time.monotonic()
+        while _ACCT.xfer_active > 0 and time.monotonic() - t0 < wait_s:
+            time.sleep(0.05)
+        time.sleep(0.5)  # a put already holding a stale queue reference lands
+        fz = _ACCT.frozen
+        if fz is None:
+            self._dump_accounting2()
+            fz = _ACCT.frozen
+        out = {"frozen_mono": round(fz["mono"], 3), "frozen_epoch": round(fz["epoch"], 3),
+               "xfer_active_at_freeze": fz["xfer_active"], "xfer_active_at_final": _ACCT.xfer_active,
+               "views": {}}
+        for v in ("view1", "view2", "view3", "view4"):
+            c = dict(fz["c"].get(v) or {k: 0 for k in ("arrived", "done", "late", "qfull",
+                                                        "policy", "xfer_lost")})
+            live = (fz.get("live") or {}).get(v, {"qlen": 0, "outq": 0})
+            det = _ACCT.retired_detail(v)
+            ret = sum(d["n"] for d in det)
+            xl = c["xfer_lost"] + ret
+            gap = (c["arrived"] - c["done"] - c["qfull"] - c["policy"] - xl
+                   - live["qlen"] - live["outq"])
+            out["views"][v] = {"arrived": c["arrived"], "done": c["done"], "late": c["late"],
+                               "qfull": c["qfull"], "policy": c["policy"],
+                               "xfer_lost_run": c["xfer_lost"], "retired_residual": ret,
+                               "xfer_lost": xl, "qlen_end": live["qlen"], "outq_end": live["outq"],
+                               "gap": gap, "retired": det}
+        print(f"[ACCT_FINAL] {time.time():.3f} {time.monotonic():.3f} "
+              f"{_json.dumps(out, separators=(',', ':'))}", flush=True)
 
     def _acct_fg_totals(self):
         """(arrived, done) summed over the scheduled foreground views (JSA I2)."""
@@ -906,10 +1073,29 @@ class ScheduleExecutor:
             _shedlog("judge_outside_window", combo=combo, planned_mono=f"{planned:.3f}",
                      obs_end_mono=f"{end_mono:.3f}")
             return
-        QTimer.singleShot(int(round((D + T) * 1000)), lambda: self._shed_check(combo, planned))
+        _tlog("shed_due", combo=combo, planned_mono=f"{planned:.3f}", t_c=f"{t_c:.3f}",
+              D=f"{D:.3f}", T=T)
+        self._shed_resched = 0
+        self._shed_timer(planned - time.monotonic(), combo, planned)
+
+    def _shed_timer(self, secs, combo, planned):
+        # v3.4 F7: this one-shot is new code, so it may use a precise timer; the
+        # callback still checks the clock itself (below).
+        ms = max(1, int(math.ceil(secs * 1000.0)))
+        QTimer.singleShot(ms, Qt.PreciseTimer, lambda: self._shed_check(combo, planned))
 
     def _shed_check(self, combo, planned):
         now = time.monotonic()
+        if now < planned:
+            # v3.4 F7: woke before the due time -> judge nothing, re-arm for the rest.
+            self._shed_resched = getattr(self, '_shed_resched', 0) + 1
+            _shedlog("early_wakeup", combo=combo, planned_mono=f"{planned:.3f}",
+                     actual_mono=f"{now:.3f}", early_ms=f"{(planned - now) * 1000:.1f}",
+                     n=self._shed_resched)
+            self._shed_timer(planned - now, combo, planned)
+            return
+        _tlog("shed_judge", combo=combo, planned_mono=f"{planned:.3f}", actual_mono=f"{now:.3f}",
+              late_ms=f"{(now - planned) * 1000:.1f}", resched=getattr(self, '_shed_resched', 0))
         if not self._running or self._viewer is None:
             _shedlog("judge_skipped", combo=combo, reason="not_running")
             return
@@ -1107,6 +1293,8 @@ class ScheduleExecutor:
                 reactive=(self.adaptive_mode == 2))
             # hot-swaps finish asynchronously; their per-view apply_done follow.
             _tlog("revert_done", to=best_combo)
+            if _PHASE_TS:
+                self._placement_check_settled("revert", best_combo)
             self._prev_running_combo = best_combo
             self._prev_placement_sig = best["sig"]
             print(f"[Executor] reverted to best placement '{best_combo}'; "
@@ -1315,7 +1503,10 @@ class ScheduleExecutor:
                       svc=("" if svc_rate is None else f"{svc_rate:.1f}"),
                       elapsed=f"{elapsed:.3f}", drops=_drops_str,
                       q=_rec["q"], d_arr=_rec.get("d_arr", ""), d_done=_rec.get("d_done", ""),
-                      dt=f"{_mono1 - _mono0:.3f}")
+                      dt=f"{_mono1 - _mono0:.3f}", lslo=self._controller_lslo_str(),
+                      drop_delta=",".join(f"{_vw}:{drop_delta[_vw]}" for _vw in drop_delta),
+                      sat_views=(",".join(saturated_views) or "none"),
+                      slope_th=slope_th, eps=eps)
             # Is this the last candidate in the search? If a validated candidate
             # fails AND there is nothing after it, the budget is exhausted:
             # revert to the best observed placement instead of default-committing
@@ -1831,6 +2022,11 @@ def main():
             print(f"[Main] QApplication error: {e}")
             exit_code = 1
         print('[Main] QApplication loop exited.')
+        if _ACCT_ON:
+            try:
+                executor._acct_final()
+            except Exception as _e:
+                print(f"[ACCT_FINAL] error: {_e}", flush=True)
         return exit_code
 
     # Otherwise, show InfoWindow and use full GUI mode
@@ -1922,6 +2118,11 @@ def main():
         exit_code = 1
 
     print('[Main] QApplication loop exited.')
+    if _ACCT_ON:
+        try:
+            executor._acct_final()
+        except Exception as _e:
+            print(f"[ACCT_FINAL] error: {_e}", flush=True)
     return exit_code
 
 if __name__ == "__main__":
