@@ -96,9 +96,11 @@ def main() -> int:
                 pass
 
     _first = True
+    _n_calls, _n_out_sum = 0, 0
     while not stop["flag"]:
         try:
             _r = engine.infer(frame=dummy_frame, max_new_tokens=args.max_new_tokens)
+            _end_mono, _end_ep = _tm.monotonic(), _tm.time()
             if _first:
                 # v3.4 F3: no per-token record exists; the first generate() call that
                 # returns tokens on this device is recorded. gen_start = return time
@@ -113,9 +115,27 @@ def main() -> int:
                           pid=os.getpid())
                 except Exception:
                     pass
+            # v4.3 F10: one line per generate() call. start = return time minus the
+            # engine's total_ms (the timed generate() span). infer() is called without
+            # measure_prefill, so the engine gives no decode time: decode_tps and
+            # t_decode_s stay empty.
+            _n_calls += 1
+            try:
+                _tot = float(_r.get("total_ms", 0.0)) / 1000.0
+                _n_out = int(_r.get("n_out", 0) or 0)
+                _n_out_sum += _n_out
+                _tlog("bg_gen", side="child", model=args.model, device=args.device, seq=_n_calls,
+                      start_mono=f"{_end_mono - _tot:.3f}", end_mono=f"{_end_mono:.3f}",
+                      start_epoch=f"{_end_ep - _tot:.3f}", end_epoch=f"{_end_ep:.3f}",
+                      n_out=_n_out, total_ms=f"{_tot * 1000.0:.0f}", decode_tps="", t_decode_s="",
+                      pid=os.getpid())
+            except Exception:
+                pass
         except Exception as e:
             print(f"{tag} infer error: {type(e).__name__}: {e}", flush=True)
             break
+    _tlog("bg_gen_end", side="child", model=args.model, device=args.device, n_calls=_n_calls,
+          n_out_sum=_n_out_sum, pid=os.getpid())
     try:
         engine.dispose()
     except Exception:
