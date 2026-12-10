@@ -1,0 +1,358 @@
+{
+ "created_utc": "2026-12-08T09:02:54+00:00",
+ "definition": "v4.3 3.9; fixed in S4 from schedules and constants only, not from run results; not changed during the campaign",
+ "t0": "first rate_change of the burst rate (rate_change combo=combination_burst; Static: its only combo)",
+ "assumptions": "transition time 0; T_v = 3 s (int(T_v) = 3); validate decides at T_v after service start; v-above (A) can advance at 0 s; durations from scripts/run_campaign.method_args (stable 15, burst 10, cand_1..4 20 s, cand_5 45 s, single-cand methods cand_1 75 s); hold rules from offline_report.md 1-6 and boundguard.py _commit_and_stay / _revert_to_best (commit hold = cap(k) - int(T_v) + sum cap(later candidates); revert hold = cap(current) - int(T_v)); skip only when a validate candidate equals the placement just left (boundguard.py skip rule).",
+ "formulas": {
+  "Static (mode 3)": "combination_burst cap = 100",
+  "Adaptive / B / exhaustive / Oracle-direct (mode 1)": "B + cap(cand_1) = 10 + 75 = 85",
+  "Stop-restart (mode 0)": "timer(burst) + cap(cand_1) + 2; timer(burst) = 12 if the burst->cand_1 transition changes placement (Q1.3), 10 if in-place (Q3, Q5) -> 89 / 87",
+  "BoundGuard / validate, commit at first evaluated candidate j": "B + sum_{i>=j} cap_i",
+  "BoundGuard / validate, revert or hold_current after n_eval rejections": "B + T_v*n_eval + cap_last - int(T_v)",
+  "A (v-above), revert / hold_current with instant advances": "B + 0 + cap_5 - int(T_v) = 52",
+  "A, exhausted without decision": "B + cap_5 = 55",
+  "C (validate, no skip, 5 x top1)": "commit at cand_1: B + 125 = 135; revert n_eval=5: 67"
+ },
+ "scenarios": {
+  "q13gpu": {
+   "rows": [
+    {
+     "method_path": "Static",
+     "earliest_end_minus_t0_s": 100
+    },
+    {
+     "method_path": "Stop-restart (placement change)",
+     "earliest_end_minus_t0_s": 89
+    },
+    {
+     "method_path": "Adaptive",
+     "earliest_end_minus_t0_s": 85
+    },
+    {
+     "method_path": "BoundGuard commit (cand_1 skipped, first eval cand_2)",
+     "earliest_end_minus_t0_s": 115
+    },
+    {
+     "method_path": "BoundGuard revert/hold_current (n_eval=4)",
+     "earliest_end_minus_t0_s": 64
+    },
+    {
+     "method_path": "exhaustive (Adaptive path)",
+     "earliest_end_minus_t0_s": 85
+    },
+    {
+     "method_path": "Oracle-direct",
+     "earliest_end_minus_t0_s": 85
+    },
+    {
+     "method_path": "Oracle-first revert (n_eval>=4)",
+     "earliest_end_minus_t0_s": 64
+    }
+   ],
+   "W_s": 64,
+   "W_from": [
+    "BoundGuard revert/hold_current (n_eval=4)",
+    "Oracle-first revert (n_eval>=4)"
+   ]
+  },
+  "q13npu": {
+   "rows": [
+    {
+     "method_path": "Static",
+     "earliest_end_minus_t0_s": 100
+    },
+    {
+     "method_path": "Stop-restart (placement change)",
+     "earliest_end_minus_t0_s": 89
+    },
+    {
+     "method_path": "Adaptive",
+     "earliest_end_minus_t0_s": 85
+    },
+    {
+     "method_path": "BoundGuard commit (cand_1 skipped, first eval cand_2)",
+     "earliest_end_minus_t0_s": 115
+    },
+    {
+     "method_path": "BoundGuard revert/hold_current (n_eval=4)",
+     "earliest_end_minus_t0_s": 64
+    },
+    {
+     "method_path": "exhaustive (Adaptive path)",
+     "earliest_end_minus_t0_s": 85
+    },
+    {
+     "method_path": "Oracle-direct",
+     "earliest_end_minus_t0_s": 85
+    },
+    {
+     "method_path": "Oracle-first revert (n_eval>=4)",
+     "earliest_end_minus_t0_s": 64
+    }
+   ],
+   "W_s": 64,
+   "W_from": [
+    "BoundGuard revert/hold_current (n_eval=4)",
+    "Oracle-first revert (n_eval>=4)"
+   ]
+  },
+  "q3": {
+   "rows": [
+    {
+     "method_path": "Static",
+     "earliest_end_minus_t0_s": 100
+    },
+    {
+     "method_path": "Stop-restart (in-place)",
+     "earliest_end_minus_t0_s": 87
+    },
+    {
+     "method_path": "Adaptive",
+     "earliest_end_minus_t0_s": 85
+    },
+    {
+     "method_path": "BoundGuard commit (cand_1 skipped)",
+     "earliest_end_minus_t0_s": 115
+    },
+    {
+     "method_path": "BoundGuard revert/hold_current (n_eval=4)",
+     "earliest_end_minus_t0_s": 64
+    },
+    {
+     "method_path": "exhaustive (Adaptive path)",
+     "earliest_end_minus_t0_s": 85
+    },
+    {
+     "method_path": "Oracle-direct",
+     "earliest_end_minus_t0_s": 85
+    },
+    {
+     "method_path": "Oracle-first revert (n_eval>=4)",
+     "earliest_end_minus_t0_s": 64
+    },
+    {
+     "method_path": "random order revert (no skip, n_eval=5)",
+     "earliest_end_minus_t0_s": 67
+    },
+    {
+     "method_path": "same-candidates-shuffled revert (r1,r2 skip cand_1: n_eval=4)",
+     "earliest_end_minus_t0_s": 64
+    },
+    {
+     "method_path": "N_cand 5 revert (n_eval=4)",
+     "earliest_end_minus_t0_s": 64
+    },
+    {
+     "method_path": "N_cand 7 revert (n_eval=6; cand_1..6 20 s, cand_7 45 s)",
+     "earliest_end_minus_t0_s": 70
+    }
+   ],
+   "W_s": 64,
+   "W_from": [
+    "BoundGuard revert/hold_current (n_eval=4)",
+    "Oracle-first revert (n_eval>=4)",
+    "same-candidates-shuffled revert (r1,r2 skip cand_1: n_eval=4)",
+    "N_cand 5 revert (n_eval=4)"
+   ]
+  },
+  "q5": {
+   "rows": [
+    {
+     "method_path": "Static",
+     "earliest_end_minus_t0_s": 100
+    },
+    {
+     "method_path": "Stop-restart (in-place)",
+     "earliest_end_minus_t0_s": 87
+    },
+    {
+     "method_path": "Adaptive",
+     "earliest_end_minus_t0_s": 85
+    },
+    {
+     "method_path": "BoundGuard commit (cand_1 skipped)",
+     "earliest_end_minus_t0_s": 115
+    },
+    {
+     "method_path": "BoundGuard revert/hold_current (n_eval=4)",
+     "earliest_end_minus_t0_s": 64
+    },
+    {
+     "method_path": "exhaustive (Adaptive path)",
+     "earliest_end_minus_t0_s": 85
+    },
+    {
+     "method_path": "Oracle-direct",
+     "earliest_end_minus_t0_s": 85
+    },
+    {
+     "method_path": "Oracle-first revert (n_eval>=4)",
+     "earliest_end_minus_t0_s": 64
+    },
+    {
+     "method_path": "random order revert (no skip, n_eval=5)",
+     "earliest_end_minus_t0_s": 67
+    },
+    {
+     "method_path": "same-candidates-shuffled revert (r1,r2 skip cand_1: n_eval=4)",
+     "earliest_end_minus_t0_s": 64
+    }
+   ],
+   "W_s": 64,
+   "W_from": [
+    "BoundGuard revert/hold_current (n_eval=4)",
+    "Oracle-first revert (n_eval>=4)",
+    "same-candidates-shuffled revert (r1,r2 skip cand_1: n_eval=4)"
+   ]
+  },
+  "q6": {
+   "rows": [
+    {
+     "method_path": "BoundGuard commit (cand_1 skipped)",
+     "earliest_end_minus_t0_s": 115
+    },
+    {
+     "method_path": "BoundGuard revert/hold_current (n_eval=4)",
+     "earliest_end_minus_t0_s": 64
+    },
+    {
+     "method_path": "A revert/hold_current (instant advances)",
+     "earliest_end_minus_t0_s": 52
+    },
+    {
+     "method_path": "A exhausted",
+     "earliest_end_minus_t0_s": 55
+    },
+    {
+     "method_path": "B",
+     "earliest_end_minus_t0_s": 85
+    },
+    {
+     "method_path": "C commit cand_1",
+     "earliest_end_minus_t0_s": 135
+    },
+    {
+     "method_path": "C revert (n_eval=5)",
+     "earliest_end_minus_t0_s": 67
+    },
+    {
+     "method_path": "Adaptive",
+     "earliest_end_minus_t0_s": 85
+    }
+   ],
+   "W_s": 52,
+   "W_from": [
+    "A revert/hold_current (instant advances)"
+   ]
+  },
+  "q4b": {
+   "rows": [
+    {
+     "method_path": "BoundGuard commit (cand_1 skipped)",
+     "earliest_end_minus_t0_s": 115
+    },
+    {
+     "method_path": "BoundGuard revert/hold_current (n_eval=4)",
+     "earliest_end_minus_t0_s": 64
+    },
+    {
+     "method_path": "A revert/hold_current (instant advances)",
+     "earliest_end_minus_t0_s": 52
+    },
+    {
+     "method_path": "A exhausted",
+     "earliest_end_minus_t0_s": 55
+    },
+    {
+     "method_path": "B",
+     "earliest_end_minus_t0_s": 85
+    },
+    {
+     "method_path": "C commit cand_1",
+     "earliest_end_minus_t0_s": 135
+    },
+    {
+     "method_path": "C revert (n_eval=5)",
+     "earliest_end_minus_t0_s": 67
+    },
+    {
+     "method_path": "Adaptive",
+     "earliest_end_minus_t0_s": 85
+    }
+   ],
+   "W_s": 52,
+   "W_from": [
+    "A revert/hold_current (instant advances)"
+   ]
+  },
+  "q4": {
+   "rows": [
+    {
+     "method_path": "BoundGuard commit (cand_1 skipped)",
+     "earliest_end_minus_t0_s": 115
+    },
+    {
+     "method_path": "BoundGuard revert/hold_current (n_eval=4)",
+     "earliest_end_minus_t0_s": 64
+    },
+    {
+     "method_path": "A revert/hold_current (instant advances)",
+     "earliest_end_minus_t0_s": 52
+    },
+    {
+     "method_path": "A exhausted",
+     "earliest_end_minus_t0_s": 55
+    },
+    {
+     "method_path": "B",
+     "earliest_end_minus_t0_s": 85
+    },
+    {
+     "method_path": "C commit cand_1",
+     "earliest_end_minus_t0_s": 135
+    },
+    {
+     "method_path": "C revert (n_eval=5)",
+     "earliest_end_minus_t0_s": 67
+    },
+    {
+     "method_path": "Adaptive",
+     "earliest_end_minus_t0_s": 85
+    },
+    {
+     "method_path": "exhaustive (Adaptive path)",
+     "earliest_end_minus_t0_s": 85
+    },
+    {
+     "method_path": "Oracle-direct",
+     "earliest_end_minus_t0_s": 85
+    },
+    {
+     "method_path": "Oracle-first revert (n_eval>=4)",
+     "earliest_end_minus_t0_s": 64
+    }
+   ],
+   "W_s": 52,
+   "W_from": [
+    "A revert/hold_current (instant advances)"
+   ]
+  },
+  "c3npu070": {
+   "rows": [
+    {
+     "method_path": "BoundGuard single cand_1 commit (burst 18, cand_1 35)",
+     "earliest_end_minus_t0_s": 53
+    },
+    {
+     "method_path": "BoundGuard single cand_1 revert/hold_current",
+     "earliest_end_minus_t0_s": 53
+    }
+   ],
+   "W_s": 53,
+   "W_from": [
+    "BoundGuard single cand_1 commit (burst 18, cand_1 35)",
+    "BoundGuard single cand_1 revert/hold_current"
+   ]
+  }
+ }
+}

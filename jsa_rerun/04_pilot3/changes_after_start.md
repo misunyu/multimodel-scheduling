@@ -1,0 +1,2 @@
+- 2026-12-08T06:45:43Z analyze_pilot3.py item 1: code took the FIRST bg_first_token after revert_start (the stopping CPU child's); docstring rule = one on the target device. Code fixed to the docstring; rule unchanged. export_phase_times revert_bg_first_token: token of the child started by the revert.
+- 2026-12-08T06:50:40Z export_phase_times.transitions: bg stop after placement_check at=end was labelled kind=revert (phase carried over from revert_start); now phase=end, kind=run_end. Seen in T1/T2/T4 transition lists; no pass item uses it.

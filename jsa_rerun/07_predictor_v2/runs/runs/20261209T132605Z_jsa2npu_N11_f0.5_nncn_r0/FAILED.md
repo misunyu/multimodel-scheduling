@@ -1,0 +1,24 @@
+# 실행 실패
+
+run_id jsa2_npu_N11_f0.5_nncn attempt 1
+
+{
+ "run_dir": "jsa_rerun/07_predictor_v2/runs/runs/20261209T132605Z_jsa2npu_N11_f0.5_nncn_r0",
+ "path": "fixed",
+ "planned_end_epoch": 1796822827.158,
+ "process_end_epoch": 1796822829.0,
+ "executor_rc": 0,
+ "wallclock_s": 62.8,
+ "process_end_minus_planned_s": 1.8420000076293945,
+ "missing": [],
+ "v4_reasons": [
+  "n_exec_start 2 != planned 1 (unintended restart)"
+ ],
+ "n_exec_start": 2,
+ "load_failed": false,
+ "llm_reasons": [],
+ "llm_flags": {},
+ "verdict": "실행 실패",
+ "n_rows": 55,
+ "gap_with_done": 1
+}
